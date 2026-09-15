@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
- 
+
 # ---------- paths ----------
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
@@ -14,23 +14,32 @@ DB_PATH = DATA_DIR / "photos.db"
 
 # ---------- face stage ----------
 INSIGHTFACE_ROOT = str(Path.home() / ".insightface")
-# antelopev2: glintr100(R100, GlintAsia 亚洲人脸训练集) —— 对美颜/亚洲域判别力
+# antelopev2: glintr100(R100, GlintAsia 亚洲人脸训练集)，对美颜/亚洲域判别力
 # 显著强于 buffalo_l 的 w600k_r50(R50, WebFace 以西方名人为主)。
 # 首次使用自动下载 ~280MB 到 INSIGHTFACE_ROOT/models/antelopev2
+# (注意: 该 zip 解压后带嵌套目录, 需把 onnx 上移一层)
 FACE_MODEL_NAME = "antelopev2"
 # FACE_MODEL_NAME = "buffalo_l"   # 旧基线，留作回退
 
-# 只加载流水线需要的 3 个模型（检测+识别+年龄性别）。
-# 两个关键点模型用不上，白占显存和加载时间。
+# 只加载流水线需要的 3 个模型（检测+识别+年龄性别）
 FACE_ALLOWED_MODULES = ["detection", "recognition", "genderage"]
 ORT_PROVIDERS = ["CUDAExecutionProvider", "CPUExecutionProvider"]
 
 DET_THRESH = 0.5        # 检测置信度阈值
-DET_SIZE = (640, 640)   # 检测器输入尺寸，buffalo_l 的标准值
+DET_SIZE = (640, 640)   # 检测器输入尺寸
 FACE_MIN_PX = 64.0      # 人脸最小可用尺寸 sqrt(面积)，小于则不参与聚类
 EMBED_DIM = 512
 
 BATCH_COMMIT = 100      # DB 批量提交粒度（张/次）
+
+# ---------- clustering (stage 3) ----------
+DET_SCORE_MIN = 0.5       # 参与聚类的最低检测分（与 DET_THRESH 同源，语义独立便于分开调）
+CLUSTER_SIM = 0.65        # 校准定稿: antelopev2 + 平均链接下 P=1.0 平台 [0.64,0.68] 的中点
+MERGE_SIM = 0.50          # 第二遍质心合并阈值（更宽松，修复过分裂）
+DBSCAN_MIN_SAMPLES = 3    # 实测@0.65: ms=3 => P=1.000/R=0.935; ms=2 => P=0.924(有误并) 故取3
+SCAN_SIMS = (0.60, 0.65, 0.70, 0.75, 0.80)   # --scan 扫描集（美颜域上移）
+WEAK_LINK_SIM = 0.50      # 簇内最小成对相似度低于此值 => 弱链 ⚠️（疑似混合簇）
+FACES_DIR = DATA_DIR / "faces"               # 复核页用的人脸裁剪图
 
 _IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 IMAGE_EXTS = sorted(_IMG_EXTS)
@@ -60,16 +69,6 @@ def ensure_cuda_dlls() -> None:
 def create_dirs() -> None:
     for d in (DATA_DIR, THUMBS_DIR, LOGS_DIR, INPUT_DIR):
         d.mkdir(parents=True, exist_ok=True)
-
-
-# ---------- clustering (stage 3) ----------
-DET_SCORE_MIN = 0.5       # 参与聚类的最低检测分（与 DET_THRESH 同源，语义独立便于分开调）
-CLUSTER_SIM = 0.65        # 校准定稿: antelopev2 + 平均链接下 P=1.0 平台 [0.64,0.68] 的中点
-MERGE_SIM = 0.50          # 第二遍质心合并阈值（更宽松，修复过分裂）
-DBSCAN_MIN_SAMPLES = 3    # 成簇最少脸数（>=3 消除巧合对；校准期与全量一致）
-SCAN_SIMS = (0.60, 0.65, 0.70, 0.75, 0.80)   # --scan 扫描集（美颜域上移）
-WEAK_LINK_SIM = 0.50      # 簇内最小成对相似度低于此值 => 弱链 ⚠️（疑似混合簇）
-FACES_DIR = DATA_DIR / "faces"               # 复核页用的人脸裁剪图
 
 
 def is_image(p: Path) -> bool:
