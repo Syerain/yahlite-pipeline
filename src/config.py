@@ -14,7 +14,11 @@ DB_PATH = DATA_DIR / "photos.db"
 
 # ---------- face stage ----------
 INSIGHTFACE_ROOT = str(Path.home() / ".insightface")
-FACE_MODEL_NAME = "buffalo_l"
+# antelopev2: glintr100(R100, GlintAsia 亚洲人脸训练集) —— 对美颜/亚洲域判别力
+# 显著强于 buffalo_l 的 w600k_r50(R50, WebFace 以西方名人为主)。
+# 首次使用自动下载 ~280MB 到 INSIGHTFACE_ROOT/models/antelopev2
+FACE_MODEL_NAME = "antelopev2"
+# FACE_MODEL_NAME = "buffalo_l"   # 旧基线，留作回退
 
 # 只加载流水线需要的 3 个模型（检测+识别+年龄性别）。
 # 两个关键点模型用不上，白占显存和加载时间。
@@ -60,10 +64,11 @@ def create_dirs() -> None:
 
 # ---------- clustering (stage 3) ----------
 DET_SCORE_MIN = 0.5       # 参与聚类的最低检测分（与 DET_THRESH 同源，语义独立便于分开调）
-CLUSTER_SIM = 0.60        # 第一遍 DBSCAN：余弦相似度阈值（eps=sqrt(2-2*sim)）
+CLUSTER_SIM = 0.65        # 校准定稿: antelopev2 + 平均链接下 P=1.0 平台 [0.64,0.68] 的中点
 MERGE_SIM = 0.50          # 第二遍质心合并阈值（更宽松，修复过分裂）
-DBSCAN_MIN_SAMPLES = 2    # 小样本用 2；全量建议 3
-SCAN_SIMS = (0.50, 0.55, 0.60, 0.65, 0.70)   # --scan 扫描集
+DBSCAN_MIN_SAMPLES = 3    # 成簇最少脸数（>=3 消除巧合对；校准期与全量一致）
+SCAN_SIMS = (0.60, 0.65, 0.70, 0.75, 0.80)   # --scan 扫描集（美颜域上移）
+WEAK_LINK_SIM = 0.50      # 簇内最小成对相似度低于此值 => 弱链 ⚠️（疑似混合簇）
 FACES_DIR = DATA_DIR / "faces"               # 复核页用的人脸裁剪图
 
 

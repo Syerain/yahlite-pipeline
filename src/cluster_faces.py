@@ -18,6 +18,8 @@ import html
 import json
 import sys
 import time
+from collections import defaultdict
+from itertools import combinations
 from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -58,9 +60,9 @@ def cluster_once(embs: np.ndarray, sim: float, min_samples: int,
                     metric="euclidean", n_jobs=-1).fit_predict(embs)
     cids = sorted({int(x) for x in labels} - {-1})
     if len(cids) >= 2:
-        cents = np.vstack([embs[labels == c].mean(axis=0) for c in cids])
-        cents = cents / (np.linalg.norm(cents, axis=1, keepdims=True) + 1e-9)
-        simmat = cents @ cents.T
+        # 平均链接：簇间平均成对相似度（行和精确计算；抗链式合并优于质心单链）
+        sums = {c: embs[labels == c].sum(axis=0) for c in cids}
+        cnts = {c: int((labels == c).sum()) for c in cids}
         parent = list(range(len(cids)))
 
         def find(x: int) -> int:
@@ -71,7 +73,9 @@ def cluster_once(embs: np.ndarray, sim: float, min_samples: int,
 
         for i in range(len(cids)):
             for j in range(i + 1, len(cids)):
-                if simmat[i, j] >= merge_sim:
+                a, b = cids[i], cids[j]
+                mean_sim = float(sums[a] @ sums[b] / (cnts[a] * cnts[b]))
+                if mean_sim >= merge_sim:
                     parent[find(i)] = find(j)
         root_min = {}
         for i, c in enumerate(cids):
@@ -94,6 +98,80 @@ def scan(embs: np.ndarray, sims) -> None:
               f"sizes={sorted(sizes, reverse=True)}")
 
 
+def load_gt(path: Path):
+    gt = []
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        for row in csv.reader(f):
+            if not row or row[0].strip().lower() in ("gt_person", "person"):
+                continue
+            if len(row) < 4:
+                continue
+            gt.append((row[0].strip(), row[1].strip(),
+                       float(row[2]), float(row[3])))
+    return gt
+
+
+def match_gt(rows, gt):
+    """按 (filename, det_score, face_size) 最近邻匹配 GT 行到 faces 行。"""
+    m: dict = {}
+    unmatched = list(gt)
+    for person, fn, score, size in gt:
+        best, best_d = None, None
+        for i, r in enumerate(rows):
+            if i in m or r["filename"] != fn:
+                continue
+            d = abs(r["det_score"] - score) + abs(r["face_size"] - size) / 100.0
+            if best_d is None or d < best_d:
+                best_d, best = d, i
+        if (best is not None
+                and abs(rows[best]["det_score"] - score) <= 0.02
+                and abs(rows[best]["face_size"] - size) <= 3.0):
+            m[best] = person
+            unmatched = [u for u in unmatched
+                         if not (u[1] == fn and u[2] == score and u[3] == size)]
+    return m, unmatched
+
+
+def report_pairs(m: dict, labels: np.ndarray) -> None:
+    idx = sorted(m)
+    pos = pred = inter = 0
+    for a, b in combinations(idx, 2):
+        same_gt = m[a] == m[b]
+        la, lb = int(labels[a]), int(labels[b])
+        same_pred = la != -1 and la == lb
+        pos += same_gt
+        pred += same_pred
+        inter += same_gt and same_pred
+    prec = inter / pred if pred else 0.0
+    rec = inter / pos if pos else 0.0
+    f1 = 2 * prec * rec / (prec + rec) if prec + rec else 0.0
+    spread: dict = defaultdict(set)
+    for i in idx:
+        if int(labels[i]) != -1:
+            spread[m[i]].add(int(labels[i]))
+    avg = sum(len(v) for v in spread.values()) / max(1, len(spread))
+    print(f"P={prec:.3f} R={rec:.3f} F1={f1:.3f} | "
+          f"分裂度={avg:.1f} (每GT人物平均横跨簇数, 越接近1越好)")
+
+
+def evaluate_gt(conn, gt_path: Path, sims) -> int:
+    rows, embs = load_qualifying(conn)
+    gt = load_gt(gt_path)
+    m, unmatched = match_gt(rows, gt)
+    print(f"[eval] matched {len(m)}/{len(gt)} GT rows "
+          f"(qualifying faces: {len(rows)})")
+    for person, fn, score, size in unmatched[:10]:
+        print(f"    unmatched: {person} {fn} {score}/{size}")
+    if len(m) < 2:
+        print("[eval] not enough matched GT rows")
+        return 1
+    for sim in sims:
+        labels = cluster_once(embs, sim, cfg.DBSCAN_MIN_SAMPLES, cfg.MERGE_SIM)
+        print(f"  sim>={sim:.2f} | ", end="")
+        report_pairs(m, labels)
+    return 0
+
+
 def save_crops(rows) -> None:
     """从缩略图按 bbox 裁出人脸小图 data/faces/<face_id>.jpg（复核页用）。"""
     cfg.FACES_DIR.mkdir(parents=True, exist_ok=True)
@@ -112,6 +190,13 @@ def save_crops(rows) -> None:
         if box[2] <= box[0] or box[3] <= box[1]:
             continue
         tw.crop(box).save(str(out), "JPEG", quality=90)
+
+
+def min_pair_sim(embs: np.ndarray, idxs) -> float:
+    m = embs[idxs]
+    if len(m) < 2:
+        return 1.0
+    return float((m @ m.T).min())
 
 
 def do_cluster(conn, sim: float) -> int:
@@ -148,6 +233,12 @@ def do_cluster(conn, sim: float) -> int:
                  centroid, updated_at) VALUES(?,?,?,?,datetime('now'))""",
             (cid, rep["id"], len(members), cent.astype(np.float32).tobytes()))
     conn.commit()
+
+    weak = {cid: min_pair_sim(embs, [i for i, _ in members])
+            for cid, members in by_cluster.items()}
+    bad = {c: round(v, 3) for c, v in weak.items() if v < cfg.WEAK_LINK_SIM}
+    if bad:
+        print(f"  weak-link clusters (min pairwise < {cfg.WEAK_LINK_SIM}): {bad}")
 
     print(f"clustered in {time.perf_counter() - t0:.1f}s | "
           f"persons={len(by_cluster)} noise={n_noise} "
@@ -269,6 +360,8 @@ def main() -> int:
                     help=f"cluster sim threshold (default {cfg.CLUSTER_SIM})")
     ap.add_argument("--sims", type=str, default=None,
                     help="comma-separated sims for --scan, e.g. 0.5,0.55,0.6")
+    ap.add_argument("--eval", type=str, default=None,
+                    help="evaluate vs GT csv: gt_person,filename,det_score,face_size")
     args = ap.parse_args()
 
     conn = db.connect()
@@ -278,6 +371,10 @@ def main() -> int:
     elif args.review:
         build_review(conn)
         rc = 0
+    elif args.eval:
+        sims = ([float(x) for x in args.sims.split(",")] if args.sims
+                else list(cfg.SCAN_SIMS))
+        rc = evaluate_gt(conn, Path(args.eval), sims)
     elif args.scan:
         sims = ([float(x) for x in args.sims.split(",")] if args.sims
                 else list(cfg.SCAN_SIMS))
