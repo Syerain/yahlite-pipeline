@@ -27,6 +27,7 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 import config as cfg
 import db
+import scene
 
 import numpy as np
 from PIL import Image
@@ -155,7 +156,8 @@ def report_pairs(m: dict, labels: np.ndarray) -> None:
           f"分裂度={avg:.1f} (每GT人物平均横跨簇数, 越接近1越好)")
 
 
-def evaluate_gt(conn, gt_path: Path, sims, attach_sim: float) -> int:
+def evaluate_gt(conn, gt_path: Path, sims, attach_sim: float,
+                pair_sim: float) -> int:
     rows, embs = load_qualifying(conn)
     gt = load_gt(gt_path)
     m, unmatched = match_gt(rows, gt)
@@ -170,6 +172,8 @@ def evaluate_gt(conn, gt_path: Path, sims, attach_sim: float) -> int:
     for sim in sims:
         labels = cluster_once(embs, sim, cfg.DBSCAN_MIN_SAMPLES, cfg.MERGE_SIM)
         attach_noise(embs, labels, attach_sim, genders)
+        scene.scene_attach(conn, labels, rows)
+        scene.scene_pair(conn, labels, rows, pair_sim)
         print(f"  sim>={sim:.2f} attach>={attach_sim} | ", end="")
         report_pairs(m, labels)
     return 0
@@ -241,7 +245,7 @@ def min_pair_sim(embs: np.ndarray, idxs) -> float:
     return float((m @ m.T).min())
 
 
-def do_cluster(conn, sim: float, attach_sim: float) -> int:
+def do_cluster(conn, sim: float, attach_sim: float, pair_sim: float) -> int:
     rows, embs = load_qualifying(conn)
     print(f"qualifying faces: {len(rows)}")
     if len(rows) < 2:
@@ -251,6 +255,8 @@ def do_cluster(conn, sim: float, attach_sim: float) -> int:
     labels = cluster_once(embs, sim, cfg.DBSCAN_MIN_SAMPLES, cfg.MERGE_SIM)
     n_attach = attach_noise(embs, labels, attach_sim,
                             [r["gender"] for r in rows])
+    n_scene = scene.scene_attach(conn, labels, rows)
+    n_pair = scene.scene_pair(conn, labels, rows, pair_sim)
 
     # 幂等重聚：清掉旧结果
     conn.execute("UPDATE faces SET cluster_id=NULL")
@@ -288,7 +294,8 @@ def do_cluster(conn, sim: float, attach_sim: float) -> int:
           f"persons={len(by_cluster)} noise={n_noise} "
           f"({n_noise / len(rows):.0%}) | sim>={sim} "
           f"merge>={cfg.MERGE_SIM} min_samples={cfg.DBSCAN_MIN_SAMPLES} "
-          f"attach>={attach_sim} ({n_attach} 张噪声脸归簇)")
+          f"attach>={attach_sim} ({n_attach} 脸吸附 + {n_scene} 套图归簇 "
+          f"+ {n_pair} 配对新建)")
     print("next: python src/cluster_faces.py --review   # 生成复核页/裁剪图/命名表")
     return 0
 
@@ -472,6 +479,9 @@ def main() -> int:
     ap.add_argument("--attach", type=float, default=cfg.ATTACH_SIM,
                     help=f"noise attach mean-sim threshold, <=0 disables "
                          f"(default {cfg.ATTACH_SIM})")
+    ap.add_argument("--pair", type=float, default=cfg.SET_PAIR_SIM,
+                    help=f"tight-set noise pair face-sim threshold, <=0 disables "
+                         f"(default {cfg.SET_PAIR_SIM})")
     ap.add_argument("--claim", nargs=2, metavar=("NAME", "FACE_IDS"),
                     help="claim noise faces into a person: --claim 小明 12,13,40")
     args = ap.parse_args()
@@ -488,7 +498,7 @@ def main() -> int:
     elif args.eval:
         sims = ([float(x) for x in args.sims.split(",")] if args.sims
                 else list(cfg.SCAN_SIMS))
-        rc = evaluate_gt(conn, Path(args.eval), sims, args.attach)
+        rc = evaluate_gt(conn, Path(args.eval), sims, args.attach, args.pair)
     elif args.scan:
         sims = ([float(x) for x in args.sims.split(",")] if args.sims
                 else list(cfg.SCAN_SIMS))
@@ -499,7 +509,7 @@ def main() -> int:
         print(f"params: sim>={args.sim} | merge>={cfg.MERGE_SIM}, "
               f"min_samples={cfg.DBSCAN_MIN_SAMPLES}, "
               f"attach>={args.attach} (attach<=0 关闭)")
-        rc = do_cluster(conn, args.sim, args.attach)
+        rc = do_cluster(conn, args.sim, args.attach, args.pair)
     conn.close()
     return rc
 

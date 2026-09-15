@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS photos (
     objects         TEXT,
     tags            TEXT,
     embedding       BLOB,
+    scene_emb       BLOB,
     ocr_text        TEXT    NOT NULL DEFAULT '',
     ocr_done        INTEGER NOT NULL DEFAULT 0,
     vlm_desc        TEXT    NOT NULL DEFAULT '',
@@ -84,6 +85,9 @@ def init_db(conn: sqlite3.Connection | None = None) -> None:
     own = conn is None
     conn = conn or connect()
     conn.executescript(SCHEMA)
+    cols = [r["name"] for r in conn.execute("PRAGMA table_info(photos)")]
+    if "scene_emb" not in cols:            # 旧库平滑迁移
+        conn.execute("ALTER TABLE photos ADD COLUMN scene_emb BLOB")
     conn.commit()
     if own:
         conn.close()
