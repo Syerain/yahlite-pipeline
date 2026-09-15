@@ -1,0 +1,437 @@
+"""人物复核工作台 WebUI (纯标准库, 零新依赖)。
+
+功能: 按机器分组展示 / 框选+Ctrl多选 / 右键菜单(随机命名/新建组/移动) /
+      拖拽换组 / 人像-非人像机器分流 / 内容寻址可迁移 id (image_uid)。
+Usage:
+    python src/webui.py          # 浏览器打开 http://127.0.0.1:8765
+"""
+from __future__ import annotations
+
+import json
+import random
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import unquote, urlparse
+
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+import config as cfg
+import db
+
+THUMB_DIR = cfg.THUMBS_DIR
+MIME = {".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+        ".png": "image/png", ".webp": "image/webp"}
+
+
+def rand_group_name(conn) -> str:
+    for _ in range(50):
+        name = "G-" + str(random.randint(1000, 9999))
+        if not conn.execute("SELECT 1 FROM persons WHERE name=?", (name,)).fetchone():
+            return name
+    return "G-" + str(random.randint(10000, 99999))
+
+
+def load_state(conn) -> dict:
+    persons = [{"id": r["cluster_id"], "name": r["name"] or "",
+                "faces": r["face_count"]}
+               for r in conn.execute(
+                   "SELECT cluster_id, name, face_count FROM persons "
+                   "ORDER BY cluster_id")]
+    rows = conn.execute("""
+        SELECT p.id, p.image_uid, p.filename, p.thumb_path, p.person_id,
+               p.has_person, p.person_score, p.width, p.height,
+               (SELECT COUNT(*) FROM faces f WHERE f.photo_id = p.id) AS n_faces,
+               (SELECT f.cluster_id FROM faces f
+                 WHERE f.photo_id = p.id AND f.cluster_id IS NOT NULL
+                 GROUP BY f.cluster_id
+                 ORDER BY COUNT(*) DESC, MAX(f.det_score) DESC LIMIT 1) AS maj_cluster
+        FROM photos p ORDER BY p.id
+    """).fetchall()
+    groups = {p["id"]: {"id": p["id"], "name": p["name"] or "#" + str(p["id"]),
+                        "faces": p["faces"], "photos": []} for p in persons}
+    noise, nonperson = [], []
+    for r in rows:
+        uid = r["image_uid"] or "t" + str(r["id"])
+        n_faces = r["n_faces"] or 0
+        hp = bool(r["has_person"]) if r["has_person"] is not None else n_faces > 0
+        is_person = n_faces > 0 or hp
+        item = {"uid": uid, "file": r["filename"],
+                "thumb": Path(r["thumb_path"]).name if r["thumb_path"] else "",
+                "faces": n_faces, "score": r["person_score"],
+                "w": r["width"], "h": r["height"]}
+        if not is_person:
+            nonperson.append(item)
+            continue
+        gid = r["person_id"] if r["person_id"] is not None else r["maj_cluster"]
+        if gid is not None and gid in groups:
+            groups[gid]["photos"].append(item)
+        else:
+            item["dangling"] = gid
+            noise.append(item)
+    return {"groups": [groups[k] for k in sorted(groups)], "noise": noise,
+            "nonperson": nonperson,
+            "stats": {"photos": len(rows),
+                      "grouped": sum(len(g["photos"]) for g in groups.values()),
+                      "noise": len(noise), "nonperson": len(nonperson)}}
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "ReviewUI/1.0"
+
+    def log_message(self, *args):
+        pass
+
+    def _send(self, code, body, ctype="application/json"):
+        data = body if isinstance(body, bytes) else json.dumps(
+            body, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        path = unquote(urlparse(self.path).path)
+        if path == "/":
+            self._send(200, PAGE.encode("utf-8"), "text/html; charset=utf-8")
+        elif path == "/api/state":
+            conn = db.connect()
+            try:
+                self._send(200, load_state(conn))
+            except Exception as e:
+                self._send(500, {"error": str(e)})
+            finally:
+                conn.close()
+        elif path.startswith("/thumbs/"):
+            f = THUMB_DIR / Path(path).name
+            if f.exists() and f.suffix.lower() in MIME:
+                self._send(200, f.read_bytes(), MIME[f.suffix.lower()])
+            else:
+                self._send(404, {"error": "not found"})
+        else:
+            self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        try:
+            ln = int(self.headers.get("Content-Length", 0))
+            body = json.loads(self.rfile.read(ln) or b"{}")
+        except Exception:
+            self._send(400, {"error": "bad json"})
+            return
+        conn = db.connect()
+        try:
+            if path == "/api/move":
+                uids = [str(u) for u in body.get("uids", [])]
+                target = body.get("target")
+                pid = None if target in ("noise", None) else int(target)
+                if uids:
+                    ph = ",".join("?" * len(uids))
+                    conn.execute(
+                        f"UPDATE photos SET person_id=? WHERE image_uid IN ({ph})",
+                        [pid] + uids)
+                    conn.commit()
+                self._send(200, {"ok": True, "moved": len(uids)})
+            elif path == "/api/rename":
+                conn.execute("UPDATE persons SET name=? WHERE cluster_id=?",
+                             (str(body.get("name", "")).strip(),
+                              int(body["id"])))
+                conn.commit()
+                self._send(200, {"ok": True})
+            elif path == "/api/new_group":
+                name = (body.get("name") or rand_group_name(conn)).strip()
+                nxt = max(
+                    conn.execute("SELECT COALESCE(MAX(cluster_id),0) "
+                                 "FROM persons").fetchone()[0],
+                    conn.execute("SELECT COALESCE(MAX(cluster_id),0) "
+                                 "FROM faces").fetchone()[0]) + 1
+                conn.execute(
+                    "INSERT INTO persons(cluster_id, name, face_count, updated_at) "
+                    "VALUES(?,?,0,datetime('now'))", (nxt, name))
+                conn.commit()
+                self._send(200, {"ok": True, "id": nxt, "name": name})
+            else:
+                self._send(404, {"error": "not found"})
+        except Exception as e:
+            self._send(500, {"error": str(e)})
+        finally:
+            conn.close()
+
+
+PAGE = r"""<!doctype html>
+<html><head><meta charset="utf-8"><title>人物复核工作台</title>
+<style>
+body{font-family:'Segoe UI',sans-serif;background:#15171c;color:#e8e8e8;margin:0;padding:14px}
+h1{font-size:18px;margin:0}
+.bar{display:flex;gap:10px;align-items:center;margin-bottom:12px;flex-wrap:wrap}
+.bar .sp{flex:1}
+button{background:#2b3444;color:#dde;border:1px solid #3d4a5f;border-radius:6px;padding:6px 12px;cursor:pointer}
+button:hover{background:#37455c}
+.meta{color:#8a93a3;font-size:12px}
+.group{margin:0 0 16px;border:1px solid #333;border-radius:8px;padding:10px}
+.group.over{border-color:#4da3ff;background:#1a2430}
+.ghead{font-weight:600;margin-bottom:8px;cursor:default}
+.gname{color:#ffd27d}
+.cnt{color:#888;font-weight:400}
+.grid{display:flex;flex-wrap:wrap;gap:10px;min-height:44px}
+.card{width:132px;background:#1f232b;border-radius:8px;padding:6px;cursor:grab;user-select:none}
+.card img{width:120px;height:120px;object-fit:cover;border-radius:5px;display:block}
+.card.sel{outline:3px solid #ffb020;background:#3a3222}
+.cap{font-size:10px;color:#9aa;margin-top:4px;word-break:break-all;line-height:1.5}
+.empty{color:#555;font-size:12px}
+.pool{border-style:dashed;border-color:#3a3f49}
+details{margin:0 0 16px}
+summary{cursor:pointer;margin-bottom:8px;color:#aab}
+.hidden{display:none}
+#menu{position:fixed;background:#22262e;border:1px solid #444;border-radius:6px;padding:4px;z-index:99;min-width:220px;box-shadow:0 6px 20px rgba(0,0,0,.5)}
+#menu div{padding:8px 12px;cursor:pointer;border-radius:4px;font-size:13px}
+#menu div:hover{background:#3a4150}
+#menu .sep{height:1px;background:#3a3f49;padding:0;margin:4px 0;cursor:default}
+.selbox{position:absolute;border:1px solid #4da3ff;background:rgba(77,163,255,.15);z-index:50;pointer-events:none}
+</style></head>
+<body>
+<div class="bar">
+  <h1>人物复核工作台</h1>
+  <span id="stat" class="meta"></span>
+  <span class="sp"></span>
+  <button onclick="newGroup(false)">➕ 新建组(随机名)</button>
+  <button onclick="refresh()">🔄 刷新</button>
+</div>
+<div id="groups"></div>
+<div id="pools"></div>
+<div id="menu" class="hidden"></div>
+<div class="meta">操作: 单击选中 / Ctrl+单击加选 / 空白处拖框多选 / 右键菜单(随机改名·新建组·移动) / 拖拽卡片到组头换组 / 拖到"未分组"移出</div>
+<script>
+let S = null, SEL = new Set();
+const board = document.getElementById('groups');
+const poolsEl = document.getElementById('pools');
+const menu = document.getElementById('menu');
+
+async function api(path, body) {
+  const r = await fetch(path, {method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(body || {})});
+  return await r.json();
+}
+async function refresh() {
+  S = await (await fetch('/api/state')).json();
+  render();
+}
+function el(tag, cls, html) {
+  const d = document.createElement(tag);
+  if (cls) d.className = cls;
+  if (html != null) d.innerHTML = html;
+  return d;
+}
+function findPhoto(uid) {
+  for (const g of S.groups) {
+    const p = g.photos.find(x => x.uid === uid);
+    if (p) return {p, gid: g.id};
+  }
+  const p = S.noise.find(x => x.uid === uid);
+  if (p) return {p, gid: 'noise'};
+  const q = S.nonperson.find(x => x.uid === uid);
+  if (q) return {p: q, gid: null};
+  return null;
+}
+function card(p, gid) {
+  const d = el('div', 'card' + (SEL.has(p.uid) ? ' sel' : ''));
+  d.draggable = true;
+  d.dataset.uid = p.uid;
+  d.dataset.gid = gid;
+  const badge = p.faces > 1 ? ' [' + p.faces + '脸]' : '';
+  const sc = (p.score != null && p.score > 0) ? ' 分' + Number(p.score).toFixed(2) : '';
+  d.innerHTML = '<img loading="lazy" src="thumbs/' + p.thumb + '">' +
+    '<div class="cap">#' + p.uid.slice(1, 9) + badge + sc + '<br>' +
+    p.file.replace(/</g, '&lt;') + '</div>';
+  d.addEventListener('click', () => toggleSel(p.uid));
+  d.addEventListener('dragstart', e => {
+    if (!SEL.has(p.uid)) { SEL.clear(); SEL.add(p.uid); renderSel(); }
+    e.dataTransfer.setData('text/plain', [...SEL].join(','));
+  });
+  d.addEventListener('contextmenu', e => {
+    e.preventDefault();
+    if (!SEL.has(p.uid)) { SEL.clear(); SEL.add(p.uid); renderSel(); }
+    showMenu(e.clientX, e.clientY);
+  });
+  return d;
+}
+function toggleSel(uid) {
+  if (SEL.has(uid)) SEL.delete(uid); else SEL.add(uid);
+  renderSel();
+}
+function renderSel() {
+  document.querySelectorAll('.card').forEach(
+    c => c.classList.toggle('sel', SEL.has(c.dataset.uid)));
+  updateBar();
+}
+function section(title, gid, photos, droppable, cls) {
+  const sec = el('section', 'group ' + (cls || ''));
+  sec.dataset.gid = gid;
+  sec.appendChild(el('div', 'ghead',
+    '<span class="gname">' + title + '</span> <span class="cnt">(' +
+    photos.length + ' 张)</span>'));
+  const grid = el('div', 'grid');
+  photos.forEach(p => grid.appendChild(card(p, gid)));
+  if (!photos.length) grid.appendChild(el('div', 'empty', '（空）'));
+  sec.appendChild(grid);
+  if (droppable) {
+    sec.addEventListener('dragover', e => {
+      e.preventDefault(); sec.classList.add('over');
+    });
+    sec.addEventListener('dragleave', () => sec.classList.remove('over'));
+    sec.addEventListener('drop', e => {
+      e.preventDefault(); sec.classList.remove('over');
+      move(e.dataTransfer.getData('text/plain'), gid);
+    });
+  }
+  return sec;
+}
+function render() {
+  board.innerHTML = '';
+  S.groups.forEach(gr => board.appendChild(section(
+    (gr.name || '#' + gr.id) + ' <span class="meta">#' + gr.id + '</span>',
+    gr.id, gr.photos, true)));
+  poolsEl.innerHTML = '';
+  poolsEl.appendChild(section('未分组 / 噪声', 'noise', S.noise, true, 'pool'));
+  const det = el('details', 'pool');
+  det.appendChild(el('summary', '',
+    '非人像 (' + S.nonperson.length + ') — 已登记数据库, 不参与人物复核'));
+  const np = el('div', 'grid');
+  S.nonperson.forEach(p => np.appendChild(card(p, null)));
+  det.appendChild(np);
+  poolsEl.appendChild(det);
+  updateBar();
+}
+function updateBar() {
+  document.getElementById('stat').textContent =
+    '已选 ' + SEL.size + ' 张 | 照片 ' + S.stats.photos + ' | 已分组 ' +
+    S.stats.grouped + ' | 噪声 ' + S.stats.noise + ' | 非人像 ' +
+    S.stats.nonperson;
+}
+async function move(uidsCsv, gid) {
+  const uids = uidsCsv.split(',').filter(x => x);
+  if (!uids.length) return;
+  const target = gid === 'noise' ? 'noise' : parseInt(gid, 10);
+  await api('/api/move', {uids, target});
+  SEL.clear();
+  refresh();
+}
+async function newGroup(moveAfter) {
+  const r = await api('/api/new_group', {});
+  if (moveAfter && SEL.size) await move([...SEL].join(','), r.id);
+  else refresh();
+}
+async function renameGroup(gid, name) {
+  await api('/api/rename', {id: Number(gid), name});
+  refresh();
+}
+function randName() { return 'G-' + (1000 + Math.floor(Math.random() * 9000)); }
+
+function showMenu(x, y) {
+  menu.innerHTML = '';
+  const gids = new Set();
+  SEL.forEach(uid => {
+    const f = findPhoto(uid);
+    if (f && f.gid !== null) gids.add(String(f.gid));
+  });
+  const add = (label, fn) => {
+    const d = el('div', '', label);
+    d.addEventListener('click', () => { hideMenu(); fn(); });
+    menu.appendChild(d);
+  };
+  const sep = () => menu.appendChild(el('div', 'sep', ''));
+  add('🎲 本组随机改名', () => {
+    if (gids.size === 1) renameGroup([...gids][0], randName());
+    else alert('请只选择同一组内的图片后再随机改名');
+  });
+  if (SEL.size) {
+    add('➕ 新建组(随机名)并移入', async () => {
+      const r = await api('/api/new_group', {});
+      await move([...SEL].join(','), r.id);
+    });
+    S.groups.forEach(gr => {
+      if (!gids.has(String(gr.id)) || gids.size > 1)
+        add('➡ 移到: ' + (gr.name || '#' + gr.id),
+          () => move([...SEL].join(','), gr.id));
+    });
+    if (![...gids].includes('noise'))
+      add('↩ 移出组(未分组)', () => move([...SEL].join(','), 'noise'));
+  }
+  sep();
+  add('🔄 刷新', refresh);
+  add('✖ 取消选择', () => { SEL.clear(); renderSel(); });
+  menu.classList.remove('hidden');
+  menu.style.left = Math.min(x, window.innerWidth - 240) + 'px';
+  menu.style.top = Math.min(y, window.innerHeight - 300) + 'px';
+}
+function hideMenu() { menu.classList.add('hidden'); }
+document.addEventListener('click', e => {
+  if (!e.target.closest('#menu')) hideMenu();
+});
+
+let box = null, boxX = 0, boxY = 0, boxKeep = false;
+document.addEventListener('mousedown', e => {
+  if (e.button !== 0) return;
+  if (e.target.closest('.card') || e.target.closest('#menu') ||
+      e.target.closest('button') || e.target.closest('details') ||
+      e.target.tagName === 'SUMMARY') return;
+  if (!e.target.closest('.grid') && !e.target.closest('.ghead') &&
+      !e.target.closest('.group') && e.target.id !== 'groups' &&
+      e.target.id !== 'pools') return;
+  boxKeep = e.ctrlKey || e.metaKey;
+  if (!boxKeep) SEL.clear();
+  box = el('div', 'selbox');
+  document.body.appendChild(box);
+  boxX = e.pageX; boxY = e.pageY; drawBox(e);
+  const mv = ev => drawBox(ev);
+  const up = ev => {
+    document.removeEventListener('mousemove', mv);
+    document.removeEventListener('mouseup', up);
+    const r = {x1: Math.min(boxX, ev.pageX), y1: Math.min(boxY, ev.pageY),
+               x2: Math.max(boxX, ev.pageX), y2: Math.max(boxY, ev.pageY)};
+    box.remove(); box = null;
+    document.querySelectorAll('.card').forEach(c => {
+      const b = c.getBoundingClientRect();
+      const x1 = window.scrollX + b.left, y1 = window.scrollY + b.top;
+      const x2 = x1 + b.width, y2 = y1 + b.height;
+      if (x1 < r.x2 && x2 > r.x1 && y1 < r.y2 && y2 > r.y1)
+        SEL.add(c.dataset.uid);
+    });
+    renderSel();
+  };
+  document.addEventListener('mousemove', mv);
+  document.addEventListener('mouseup', up);
+  e.preventDefault();
+});
+function drawBox(e) {
+  box.style.left = Math.min(boxX, e.pageX) + 'px';
+  box.style.top = Math.min(boxY, e.pageY) + 'px';
+  box.style.width = Math.abs(e.pageX - boxX) + 'px';
+  box.style.height = Math.abs(e.pageY - boxY) + 'px';
+}
+
+refresh();
+
+</script></body></html>"""
+
+
+def main() -> int:
+    conn = db.connect()
+    db.init_db(conn)
+    conn.close()
+    addr = ("127.0.0.1", cfg.WEBUI_PORT)
+    httpd = ThreadingHTTPServer(addr, Handler)
+    print(f"人物复核工作台: http://127.0.0.1:{cfg.WEBUI_PORT}  (Ctrl+C 停止)")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("bye")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+

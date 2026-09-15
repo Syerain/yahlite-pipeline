@@ -31,6 +31,10 @@ CREATE TABLE IF NOT EXISTS photos (
     tags            TEXT,
     embedding       BLOB,
     scene_emb       BLOB,
+    image_uid       TEXT,
+    person_id       INTEGER,
+    person_score    REAL,
+    has_person      INTEGER,
     ocr_text        TEXT    NOT NULL DEFAULT '',
     ocr_done        INTEGER NOT NULL DEFAULT 0,
     vlm_desc        TEXT    NOT NULL DEFAULT '',
@@ -86,8 +90,16 @@ def init_db(conn: sqlite3.Connection | None = None) -> None:
     conn = conn or connect()
     conn.executescript(SCHEMA)
     cols = [r["name"] for r in conn.execute("PRAGMA table_info(photos)")]
-    if "scene_emb" not in cols:            # 旧库平滑迁移
-        conn.execute("ALTER TABLE photos ADD COLUMN scene_emb BLOB")
+    new_cols = {"scene_emb": "BLOB", "image_uid": "TEXT", "person_id": "INTEGER",
+                "person_score": "REAL", "has_person": "INTEGER"}
+    for col, ctype in new_cols.items():
+        if col not in cols:            # 旧库平滑迁移
+            conn.execute(f"ALTER TABLE photos ADD COLUMN {col} {ctype}")
+    # 可迁移 id = 内容寻址 (blake2b 前24位), 换库/移动文件不失效
+    # (同内容精确重复的行共用同一 uid, 属预期语义; 去重由 is_dup 机制负责)
+    conn.execute("UPDATE photos SET image_uid = 'i' || substr(file_hash, 1, 24) "
+                 "WHERE image_uid IS NULL AND file_hash IS NOT NULL")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_photos_uid ON photos(image_uid)")
     conn.commit()
     if own:
         conn.close()
