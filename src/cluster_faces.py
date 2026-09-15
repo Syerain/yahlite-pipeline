@@ -1,0 +1,274 @@
+"""Stage 3: two-pass face clustering + HTML review page + naming.
+
+Modes:
+    python src/cluster_faces.py                  # recluster + rebuild review page
+    python src/cluster_faces.py --scan           # threshold sweep (read-only)
+    python src/cluster_faces.py --apply person_map.csv   # write names into persons
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import html
+import json
+import sys
+import time
+from pathlib import Path
+
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+import config as cfg
+import db
+
+import numpy as np
+from PIL import Image
+from sklearn.cluster import DBSCAN
+
+
+def load_qualifying(conn):
+    """所有达到质量门槛的脸（无论是否已聚类），供全量重聚。"""
+    rows = conn.execute(
+        """SELECT f.id, f.photo_id, f.bbox, f.det_score, f.face_size, f.embedding,
+                  f.age, f.gender, p.filename, p.width, p.height, p.thumb_path
+           FROM faces f JOIN photos p ON p.id = f.photo_id
+           WHERE f.det_score >= ? AND f.face_size >= ?""",
+        (cfg.DET_SCORE_MIN, cfg.FACE_MIN_PX)).fetchall()
+    if not rows:
+        return rows, np.zeros((0, cfg.EMBED_DIM), np.float32)
+    embs = np.vstack([np.frombuffer(r["embedding"], dtype=np.float32) for r in rows])
+    return rows, embs
+
+
+def renumber(labels: np.ndarray) -> np.ndarray:
+    ids = sorted({int(x) for x in labels} - {-1})
+    mapping = {c: i + 1 for i, c in enumerate(ids)}
+    return np.array([mapping.get(int(x), -1) for x in labels], dtype=int)
+
+
+def cluster_once(embs: np.ndarray, sim: float, min_samples: int,
+                 merge_sim: float) -> np.ndarray:
+    """Pass1: DBSCAN on L2-normalized vectors; Pass2: centroid merge."""
+    eps = (2.0 - 2.0 * sim) ** 0.5
+    labels = DBSCAN(eps=eps, min_samples=min_samples,
+                    metric="euclidean", n_jobs=-1).fit_predict(embs)
+    cids = sorted({int(x) for x in labels} - {-1})
+    if len(cids) >= 2:
+        cents = np.vstack([embs[labels == c].mean(axis=0) for c in cids])
+        cents = cents / (np.linalg.norm(cents, axis=1, keepdims=True) + 1e-9)
+        simmat = cents @ cents.T
+        parent = list(range(len(cids)))
+
+        def find(x: int) -> int:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        for i in range(len(cids)):
+            for j in range(i + 1, len(cids)):
+                if simmat[i, j] >= merge_sim:
+                    parent[find(i)] = find(j)
+        root_min = {}
+        for i, c in enumerate(cids):
+            r = find(i)
+            root_min[r] = min(root_min.get(r, c), c)
+        remap = {c: root_min[find(i)] for i, c in enumerate(cids)}
+        labels = np.array([remap.get(int(x), -1) for x in labels], dtype=int)
+    return renumber(labels)
+
+
+def scan(embs: np.ndarray) -> None:
+    print(f"--scan: {len(embs)} faces, min_samples={cfg.DBSCAN_MIN_SAMPLES}")
+    for sim in cfg.SCAN_SIMS:
+        labels = cluster_once(embs, sim, cfg.DBSCAN_MIN_SAMPLES, cfg.MERGE_SIM)
+        ks = sorted({int(x) for x in labels} - {-1})
+        noise = int((labels == -1).sum())
+        sizes = [int((labels == k).sum()) for k in ks]
+        print(f"  sim>={sim:.2f} | clusters={len(ks):3d} | "
+              f"noise={noise:4d} ({noise / len(labels):4.0%}) | "
+              f"sizes={sorted(sizes, reverse=True)}")
+
+
+def save_crops(rows) -> None:
+    """从缩略图按 bbox 裁出人脸小图 data/faces/<face_id>.jpg（复核页用）。"""
+    cfg.FACES_DIR.mkdir(parents=True, exist_ok=True)
+    for r in rows:
+        out = cfg.FACES_DIR / f"{r['id']}.jpg"
+        if out.exists() or not r["thumb_path"]:
+            continue
+        tw = Image.open(r["thumb_path"])
+        sx = tw.width / max(1, r["width"])
+        sy = tw.height / max(1, r["height"])
+        x1, y1, x2, y2 = (float(v) for v in json.loads(r["bbox"]))
+        mx, my = (x2 - x1) * 0.2, (y2 - y1) * 0.2
+        box = (max(0, int((x1 - mx) * sx)), max(0, int((y1 - my) * sy)),
+               min(tw.width, int((x2 + mx) * sx)),
+               min(tw.height, int((y2 + my) * sy)))
+        if box[2] <= box[0] or box[3] <= box[1]:
+            continue
+        tw.crop(box).save(str(out), "JPEG", quality=90)
+
+
+def do_cluster(conn) -> int:
+    rows, embs = load_qualifying(conn)
+    print(f"qualifying faces: {len(rows)}")
+    if len(rows) < 2:
+        print("not enough faces to cluster")
+        return 1
+    t0 = time.perf_counter()
+    labels = cluster_once(embs, cfg.CLUSTER_SIM, cfg.DBSCAN_MIN_SAMPLES, cfg.MERGE_SIM)
+
+    # 幂等重聚：清掉旧结果
+    conn.execute("UPDATE faces SET cluster_id=NULL")
+    conn.execute("DELETE FROM persons")
+
+    by_cluster: dict = {}
+    n_noise = 0
+    for i, (r, lab) in enumerate(zip(rows, labels)):
+        lab = int(lab)
+        if lab == -1:
+            n_noise += 1
+            continue
+        conn.execute("UPDATE faces SET cluster_id=? WHERE id=?", (lab, r["id"]))
+        by_cluster.setdefault(lab, []).append((i, r))
+
+    for cid, members in sorted(by_cluster.items()):
+        idxs = [i for i, _ in members]
+        cent = embs[idxs].mean(axis=0)
+        cent = cent / (np.linalg.norm(cent) + 1e-9)
+        rep = max((r for _, r in members),
+                  key=lambda m: (m["det_score"], m["face_size"]))
+        conn.execute(
+            """INSERT INTO persons(cluster_id, rep_face_id, face_count,
+                 centroid, updated_at) VALUES(?,?,?,?,datetime('now'))""",
+            (cid, rep["id"], len(members), cent.astype(np.float32).tobytes()))
+    conn.commit()
+
+    save_crops(rows)
+    write_review(conn)
+    write_person_map(conn)
+    print(f"clustered in {time.perf_counter() - t0:.1f}s | "
+          f"persons={len(by_cluster)} noise={n_noise} "
+          f"({n_noise / len(rows):.0%}) | sim>={cfg.CLUSTER_SIM} "
+          f"merge>={cfg.MERGE_SIM}")
+    print(f"review page: {cfg.DATA_DIR / 'review.html'}")
+    print(f"name sheet  : {cfg.DATA_DIR / 'person_map.csv'}")
+    return 0
+
+
+def face_cells(faces) -> list:
+    cells = []
+    for f in faces:
+        cap = (f"{html.escape(str(f['filename']))}<br>"
+               f"score {f['det_score']:.2f} / {f['face_size']:.0f}px"
+               + (f" / {f['gender']} {f['age']:.0f}"
+                  if f["age"] is not None else ""))
+        cells.append(
+            f'<div class="card"><img src="faces/{f["id"]}.jpg" loading="lazy">'
+            f'<div class="cap">{cap}</div></div>')
+    return cells
+
+
+def write_review(conn) -> None:
+    faces = conn.execute(
+        """SELECT f.id, f.cluster_id, f.det_score, f.face_size, f.age, f.gender,
+                  p.filename, p.thumb_path, p.width, p.height, f.bbox
+           FROM faces f JOIN photos p ON p.id = f.photo_id
+           WHERE f.det_score>=? AND f.face_size>=?""",
+        (cfg.DET_SCORE_MIN, cfg.FACE_MIN_PX)).fetchall()
+    save_crops(faces)
+    names = {r["cluster_id"]: r["name"]
+             for r in conn.execute("SELECT cluster_id, name FROM persons")}
+    groups: dict = {}
+    for f in faces:
+        groups.setdefault(f["cluster_id"], []).append(f)
+
+    n_c = len([k for k in groups if k is not None])
+    h = [f"""<!doctype html><html><head><meta charset="utf-8">
+<title>Face review</title><style>
+body{{font-family:'Segoe UI',sans-serif;background:#111;color:#eee;margin:20px}}
+h2{{border-bottom:1px solid #444;padding-bottom:6px}}
+.grid{{display:flex;flex-wrap:wrap;gap:10px}}
+.card{{width:130px;background:#1c1c1c;border-radius:6px;padding:6px}}
+.card img{{width:118px;height:118px;object-fit:cover;border-radius:4px}}
+.cap{{font-size:10px;color:#aaa;margin-top:4px;line-height:1.4}}
+.meta{{color:#888;font-size:12px}}
+</style></head><body>
+<h1>人脸复核 · {n_c} 个人物 / {len(faces)} 张脸</h1>
+<p class="meta">编辑 data/person_map.csv 填写名字后运行
+<code>python src/cluster_faces.py --apply data/person_map.csv</code></p>"""]
+    for cid in sorted(k for k in groups if k is not None):
+        members = groups[cid]
+        name = names.get(cid, "") or ""
+        title = f"人物 #{cid} · {html.escape(name) or '（未命名）'} · {len(members)} 张"
+        h.append(f"<h2>{title}</h2><div class='grid'>")
+        h.extend(face_cells(members))
+        h.append("</div>")
+    if None in groups:
+        h.append(f"<h2>未归簇 / 噪声 · {len(groups[None])} 张</h2><div class='grid'>")
+        h.extend(face_cells(groups[None]))
+        h.append("</div>")
+    h.append("</body></html>")
+    (cfg.DATA_DIR / "review.html").write_text("\n".join(h), encoding="utf-8")
+
+
+def write_person_map(conn) -> None:
+    out = cfg.DATA_DIR / "person_map.csv"
+    rows = conn.execute(
+        "SELECT cluster_id, name, face_count FROM persons ORDER BY cluster_id").fetchall()
+    with open(out, "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f)
+        w.writerow(["cluster_id", "name"])
+        for r in rows:
+            w.writerow([r["cluster_id"], r["name"]])
+
+
+def apply_names(conn, path: Path) -> int:
+    n = 0
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        for row in csv.reader(f):
+            if not row or row[0].strip().lower() == "cluster_id":
+                continue
+            try:
+                cid = int(row[0])
+            except ValueError:
+                continue
+            name = row[1].strip() if len(row) > 1 else ""
+            cur = conn.execute(
+                "UPDATE persons SET name=?, updated_at=datetime('now') "
+                "WHERE cluster_id=?", (name, cid))
+            n += cur.rowcount
+    conn.commit()
+    print(f"applied names to {n} person(s)")
+    for r in conn.execute("SELECT cluster_id, name, face_count FROM persons "
+                          "ORDER BY cluster_id"):
+        print(f"  #{r['cluster_id']} -> {r['name'] or '(未命名)'} "
+              f"({r['face_count']} faces)")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--scan", action="store_true", help="threshold sweep, read-only")
+    ap.add_argument("--apply", type=str, default=None,
+                    help="apply person_map.csv (cluster_id,name)")
+    args = ap.parse_args()
+
+    conn = db.connect()
+    db.init_db(conn)
+    if args.apply:
+        rc = apply_names(conn, Path(args.apply))
+    elif args.scan:
+        _, embs = load_qualifying(conn)
+        scan(embs)
+        rc = 0
+    else:
+        rc = do_cluster(conn)
+    conn.close()
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+

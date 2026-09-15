@@ -59,6 +59,7 @@ def create_dirs() -> None:
 
 
 # ---------- clustering (stage 3) ----------
+DET_SCORE_MIN = 0.5       # 参与聚类的最低检测分（与 DET_THRESH 同源，语义独立便于分开调）
 CLUSTER_SIM = 0.60        # 第一遍 DBSCAN：余弦相似度阈值（eps=sqrt(2-2*sim)）
 MERGE_SIM = 0.50          # 第二遍质心合并阈值（更宽松，修复过分裂）
 DBSCAN_MIN_SAMPLES = 2    # 小样本用 2；全量建议 3
