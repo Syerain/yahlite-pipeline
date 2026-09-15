@@ -6,8 +6,10 @@ from pathlib import Path
 
 # ---------- paths ----------
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+# 任务级输入源可用环境变量 YAHLITE_INPUT 覆盖 (例: H:\GLs-Ultra24\AIRSILK)
+INPUT_DIR = Path(os.environ.get("YAHLITE_INPUT")
+                 or (PROJECT_ROOT / "input"))
 DATA_DIR = PROJECT_ROOT / "data"
-INPUT_DIR = PROJECT_ROOT / "input"
 THUMBS_DIR = DATA_DIR / "thumbnails"
 LOGS_DIR = PROJECT_ROOT / "logs"
 DB_PATH = DATA_DIR / "photos.db"

@@ -116,14 +116,21 @@ def main() -> int:
         return 0
 
     n = 0
+    bad = 0
     t0 = time.perf_counter()
     with torch.no_grad():
         for i0 in range(0, len(rows), BATCH):
             chunk = rows[i0:i0 + BATCH]
-            imgs = []
+            pairs = []
             for r in chunk:
                 p = r["thumb_path"] or r["path"]
-                imgs.append(Image.open(str(p)).convert("RGB"))
+                try:
+                    pairs.append((r, Image.open(str(p)).convert("RGB")))
+                except Exception:
+                    bad += 1
+            if not pairs:
+                continue
+            imgs = [im for _, im in pairs]
             inputs = processor(images=imgs, return_tensors="pt")
             inputs = {k: (v.to("cuda", torch.float16) if v.is_floating_point()
                           else v.to("cuda")) for k, v in inputs.items()}
@@ -131,15 +138,15 @@ def main() -> int:
             if hasattr(feats, "pooler_output"):   # transformers 5.x 返回输出对象
                 feats = feats.pooler_output
             feats = feats / feats.norm(dim=-1, keepdim=True)
-            for r, f in zip(chunk, feats):
+            for (r, _), f in zip(pairs, feats):
                 blob = f.float().cpu().numpy().astype(np.float16).tobytes()
                 conn.execute("UPDATE photos SET scene_emb=? WHERE id=?",
                              (blob, r["id"]))
             conn.commit()
-            n += len(chunk)
+            n += len(pairs)
             rate = n / (time.perf_counter() - t0)
             print(f"  ...{n}/{len(rows)} ({rate:.1f} img/s)")
-    print("done")
+    print(f"done (bad={bad})")
     conn.close()
     return 0
 
