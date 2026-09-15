@@ -14,6 +14,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
+import csv
+
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 import config as cfg
@@ -417,18 +419,109 @@ refresh();
 </script></body></html>"""
 
 
+def export_assignments(conn, path: Path) -> int:
+    """导出人工分组快照: image_uid -> 组 (含机器组来源标记), 可备份/迁移。"""
+    rows = conn.execute("""
+        SELECT p.image_uid, p.filename, p.person_id,
+               pn.name AS gname,
+               (SELECT f.cluster_id FROM faces f
+                 WHERE f.photo_id = p.id AND f.cluster_id IS NOT NULL
+                 GROUP BY f.cluster_id
+                 ORDER BY COUNT(*) DESC, MAX(f.det_score) DESC LIMIT 1) AS maj
+        FROM photos p LEFT JOIN persons pn ON pn.cluster_id = p.person_id
+        ORDER BY p.id
+    """).fetchall()
+    with open(path, "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f)
+        w.writerow(["image_uid", "filename", "group_id", "group_name", "source"])
+        for r in rows:
+            if r["person_id"] is not None:
+                src, gid, gname = "manual", r["person_id"], r["gname"] or ""
+            elif r["maj"] is not None:
+                src, gid, gname = "machine", r["maj"], ""
+            else:
+                src, gid, gname = "unassigned", "", ""
+            w.writerow([r["image_uid"] or "", r["filename"], gid, gname, src])
+    print(f"exported {len(rows)} row(s) -> {path}")
+    return 0
+
+
+def import_assignments(conn, path: Path) -> int:
+    """按 image_uid 恢复人工分组: 组按 group_name 重建/复用, 与组id重编号无关。"""
+    n = miss = 0
+    cache: dict = {}
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        for row in csv.DictReader(f):
+            if row.get("source") != "manual":
+                continue
+            uid, gname = (row.get("image_uid") or "").strip(), \
+                (row.get("group_name") or "").strip()
+            if not uid or not gname:
+                continue
+            if gname not in cache:
+                prow = conn.execute(
+                    "SELECT cluster_id FROM persons WHERE name=?",
+                    (gname,)).fetchone()
+                if prow:
+                    cache[gname] = prow["cluster_id"]
+                else:
+                    nxt = max(
+                        conn.execute("SELECT COALESCE(MAX(cluster_id),0) "
+                                     "FROM persons").fetchone()[0],
+                        conn.execute("SELECT COALESCE(MAX(cluster_id),0) "
+                                     "FROM faces").fetchone()[0]) + 1
+                    conn.execute(
+                        "INSERT INTO persons(cluster_id, name, face_count, "
+                        "updated_at) VALUES(?,?,0,datetime('now'))",
+                        (nxt, gname))
+                    cache[gname] = nxt
+            cur = conn.execute("UPDATE photos SET person_id=? WHERE image_uid=?",
+                               (cache[gname], uid))
+            n += cur.rowcount
+            if cur.rowcount == 0:
+                miss += 1
+    conn.commit()
+    print(f"imported {n} manual assignment(s) (unmatched uid: {miss})")
+    return 0
+
+
+def checkpoint(conn) -> None:
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    conn.commit()
+
+
 def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--export", metavar="CSV",
+                    help="导出人工分组快照 (复核完成后执行)")
+    ap.add_argument("--import-assignments", metavar="CSV",
+                    help="按 image_uid 恢复人工分组 (重聚后/迁移后执行)")
+    ap.add_argument("--checkpoint", action="store_true",
+                    help="将 WAL 落盘合并进 photos.db (备份前执行)")
+    args = ap.parse_args()
+
     conn = db.connect()
     db.init_db(conn)
+    if args.export:
+        rc = export_assignments(conn, Path(args.export))
+    elif args.import_assignments:
+        rc = import_assignments(conn, Path(args.import_assignments))
+    elif args.checkpoint:
+        checkpoint(conn)
+        print("WAL checkpoint done")
+        rc = 0
+    else:
+        conn.close()
+        addr = ("127.0.0.1", cfg.WEBUI_PORT)
+        httpd = ThreadingHTTPServer(addr, Handler)
+        print(f"人物复核工作台: http://127.0.0.1:{cfg.WEBUI_PORT}  (Ctrl+C 停止)")
+        try:
+            httpd.serve_forever()
+        except KeyboardInterrupt:
+            print("bye")
+        return 0
     conn.close()
-    addr = ("127.0.0.1", cfg.WEBUI_PORT)
-    httpd = ThreadingHTTPServer(addr, Handler)
-    print(f"人物复核工作台: http://127.0.0.1:{cfg.WEBUI_PORT}  (Ctrl+C 停止)")
-    try:
-        httpd.serve_forever()
-    except KeyboardInterrupt:
-        print("bye")
-    return 0
+    return rc
 
 
 if __name__ == "__main__":
