@@ -7,6 +7,7 @@ Usage:
 """
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 import time
@@ -32,14 +33,16 @@ def decode_bgr(path: str) -> np.ndarray:
     return cv2.cvtColor(np.asarray(img), cv2.COLOR_RGB2BGR)
 
 
-def main() -> int:
+def main(force: bool) -> int:
     t0 = time.perf_counter()
     conn = db.connect()
     db.init_db(conn)
+    gate = ">=1" if force else "=1"
     rows = conn.execute(
         "SELECT id, path FROM photos "
-        "WHERE processed_stage=1 AND is_dup=0 ORDER BY id").fetchall()
-    print(f"stage2: {len(rows)} photo(s) to process")
+        f"WHERE processed_stage{gate} AND is_dup=0 ORDER BY id").fetchall()
+    print(f"stage2: {len(rows)} photo(s) to process "
+          f"(det_thresh={cfg.DET_THRESH}, force={force})")
     if not rows:
         conn.close()
         return 0
@@ -96,8 +99,12 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--force", action="store_true",
+                    help="re-extract photos already at processed_stage>=1")
+    args = ap.parse_args()
     try:
-        sys.exit(main())
+        sys.exit(main(args.force))
     finally:
         import torch
         torch.cuda.empty_cache()

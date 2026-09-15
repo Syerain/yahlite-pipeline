@@ -4,6 +4,10 @@ Modes:
     python src/cluster_faces.py                  # recluster + rebuild review page
     python src/cluster_faces.py --scan           # threshold sweep (read-only)
     python src/cluster_faces.py --apply person_map.csv   # write names into persons
+
+CLI 只暴露校准灵活项，其余参数固化在 config.py：
+    --sim 0.55           聚类相似度阈值（校准主旋钮）
+    --sims 0.5,0.6,0.7   --scan 的自定义扫描列表
 """
 from __future__ import annotations
 
@@ -77,9 +81,9 @@ def cluster_once(embs: np.ndarray, sim: float, min_samples: int,
     return renumber(labels)
 
 
-def scan(embs: np.ndarray) -> None:
+def scan(embs: np.ndarray, sims) -> None:
     print(f"--scan: {len(embs)} faces, min_samples={cfg.DBSCAN_MIN_SAMPLES}")
-    for sim in cfg.SCAN_SIMS:
+    for sim in sims:
         labels = cluster_once(embs, sim, cfg.DBSCAN_MIN_SAMPLES, cfg.MERGE_SIM)
         ks = sorted({int(x) for x in labels} - {-1})
         noise = int((labels == -1).sum())
@@ -109,14 +113,14 @@ def save_crops(rows) -> None:
         tw.crop(box).save(str(out), "JPEG", quality=90)
 
 
-def do_cluster(conn) -> int:
+def do_cluster(conn, sim: float) -> int:
     rows, embs = load_qualifying(conn)
     print(f"qualifying faces: {len(rows)}")
     if len(rows) < 2:
         print("not enough faces to cluster")
         return 1
     t0 = time.perf_counter()
-    labels = cluster_once(embs, cfg.CLUSTER_SIM, cfg.DBSCAN_MIN_SAMPLES, cfg.MERGE_SIM)
+    labels = cluster_once(embs, sim, cfg.DBSCAN_MIN_SAMPLES, cfg.MERGE_SIM)
 
     # 幂等重聚：清掉旧结果
     conn.execute("UPDATE faces SET cluster_id=NULL")
@@ -149,8 +153,8 @@ def do_cluster(conn) -> int:
     write_person_map(conn)
     print(f"clustered in {time.perf_counter() - t0:.1f}s | "
           f"persons={len(by_cluster)} noise={n_noise} "
-          f"({n_noise / len(rows):.0%}) | sim>={cfg.CLUSTER_SIM} "
-          f"merge>={cfg.MERGE_SIM}")
+          f"({n_noise / len(rows):.0%}) | sim>={sim} "
+          f"merge>={cfg.MERGE_SIM} min_samples={cfg.DBSCAN_MIN_SAMPLES}")
     print(f"review page: {cfg.DATA_DIR / 'review.html'}")
     print(f"name sheet  : {cfg.DATA_DIR / 'person_map.csv'}")
     return 0
@@ -252,6 +256,10 @@ def main() -> int:
     ap.add_argument("--scan", action="store_true", help="threshold sweep, read-only")
     ap.add_argument("--apply", type=str, default=None,
                     help="apply person_map.csv (cluster_id,name)")
+    ap.add_argument("--sim", type=float, default=cfg.CLUSTER_SIM,
+                    help=f"cluster sim threshold (default {cfg.CLUSTER_SIM})")
+    ap.add_argument("--sims", type=str, default=None,
+                    help="comma-separated sims for --scan, e.g. 0.5,0.55,0.6")
     args = ap.parse_args()
 
     conn = db.connect()
@@ -259,11 +267,15 @@ def main() -> int:
     if args.apply:
         rc = apply_names(conn, Path(args.apply))
     elif args.scan:
+        sims = ([float(x) for x in args.sims.split(",")] if args.sims
+                else list(cfg.SCAN_SIMS))
         _, embs = load_qualifying(conn)
-        scan(embs)
+        scan(embs, sims)
         rc = 0
     else:
-        rc = do_cluster(conn)
+        print(f"params: sim>={args.sim} | merge>={cfg.MERGE_SIM}, "
+              f"min_samples={cfg.DBSCAN_MIN_SAMPLES} (from config)")
+        rc = do_cluster(conn, args.sim)
     conn.close()
     return rc
 
