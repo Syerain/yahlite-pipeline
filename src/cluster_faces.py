@@ -1,7 +1,8 @@
 """Stage 3: two-pass face clustering + HTML review page + naming.
 
 Modes:
-    python src/cluster_faces.py                  # recluster + rebuild review page
+    python src/cluster_faces.py                  # recluster (DB only, no artifacts)
+    python src/cluster_faces.py --review         # rebuild review page + crops + person_map
     python src/cluster_faces.py --scan           # threshold sweep (read-only)
     python src/cluster_faces.py --apply person_map.csv   # write names into persons
 
@@ -148,15 +149,11 @@ def do_cluster(conn, sim: float) -> int:
             (cid, rep["id"], len(members), cent.astype(np.float32).tobytes()))
     conn.commit()
 
-    save_crops(rows)
-    write_review(conn)
-    write_person_map(conn)
     print(f"clustered in {time.perf_counter() - t0:.1f}s | "
           f"persons={len(by_cluster)} noise={n_noise} "
           f"({n_noise / len(rows):.0%}) | sim>={sim} "
           f"merge>={cfg.MERGE_SIM} min_samples={cfg.DBSCAN_MIN_SAMPLES}")
-    print(f"review page: {cfg.DATA_DIR / 'review.html'}")
-    print(f"name sheet  : {cfg.DATA_DIR / 'person_map.csv'}")
+    print("next: python src/cluster_faces.py --review   # 生成复核页/裁剪图/命名表")
     return 0
 
 
@@ -227,6 +224,15 @@ def write_person_map(conn) -> None:
             w.writerow([r["cluster_id"], r["name"]])
 
 
+def build_review(conn) -> None:
+    """按当前 DB 状态重建全部复核产物（裁剪图 + review.html + person_map.csv）。"""
+    write_review(conn)      # 内部已包含 save_crops
+    write_person_map(conn)
+    print(f"review page: {cfg.DATA_DIR / 'review.html'}")
+    print(f"name sheet  : {cfg.DATA_DIR / 'person_map.csv'}")
+    print(f"face crops  : {cfg.FACES_DIR}")
+
+
 def apply_names(conn, path: Path) -> int:
     n = 0
     with open(path, newline="", encoding="utf-8-sig") as f:
@@ -248,12 +254,15 @@ def apply_names(conn, path: Path) -> int:
                           "ORDER BY cluster_id"):
         print(f"  #{r['cluster_id']} -> {r['name'] or '(未命名)'} "
               f"({r['face_count']} faces)")
+    print("next: python src/cluster_faces.py --review   # 刷新复核页")
     return 0
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--scan", action="store_true", help="threshold sweep, read-only")
+    ap.add_argument("--review", action="store_true",
+                    help="rebuild review page + crops + person_map from current DB")
     ap.add_argument("--apply", type=str, default=None,
                     help="apply person_map.csv (cluster_id,name)")
     ap.add_argument("--sim", type=float, default=cfg.CLUSTER_SIM,
@@ -266,6 +275,9 @@ def main() -> int:
     db.init_db(conn)
     if args.apply:
         rc = apply_names(conn, Path(args.apply))
+    elif args.review:
+        build_review(conn)
+        rc = 0
     elif args.scan:
         sims = ([float(x) for x in args.sims.split(",")] if args.sims
                 else list(cfg.SCAN_SIMS))
