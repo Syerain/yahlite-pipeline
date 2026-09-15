@@ -35,6 +35,7 @@ BATCH_COMMIT = 100      # DB 批量提交粒度（张/次）
 # ---------- clustering (stage 3) ----------
 DET_SCORE_MIN = 0.5       # 参与聚类的最低检测分（与 DET_THRESH 同源，语义独立便于分开调）
 CLUSTER_SIM = 0.65        # 校准定稿: antelopev2 + 平均链接下 P=1.0 平台 [0.64,0.68] 的中点
+ATTACH_SIM = 0.58         # 噪声吸附阈值: 与簇平均相似度达标即归入(<=0 关闭); 校准灵活项 --attach
 MERGE_SIM = 0.50          # 第二遍质心合并阈值（更宽松，修复过分裂）
 DBSCAN_MIN_SAMPLES = 3    # 实测@0.65: ms=3 => P=1.000/R=0.935; ms=2 => P=0.924(有误并) 故取3
 SCAN_SIMS = (0.60, 0.65, 0.70, 0.75, 0.80)   # --scan 扫描集（美颜域上移）

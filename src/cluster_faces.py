@@ -5,6 +5,7 @@ Modes:
     python src/cluster_faces.py --review         # rebuild review page + crops + person_map
     python src/cluster_faces.py --scan           # threshold sweep (read-only)
     python src/cluster_faces.py --apply person_map.csv   # write names into persons
+    python src/cluster_faces.py --claim 小明 12,13,40    # manual claim noise faces
 
 CLI 只暴露校准灵活项，其余参数固化在 config.py：
     --sim 0.55           聚类相似度阈值（校准主旋钮）
@@ -154,7 +155,7 @@ def report_pairs(m: dict, labels: np.ndarray) -> None:
           f"分裂度={avg:.1f} (每GT人物平均横跨簇数, 越接近1越好)")
 
 
-def evaluate_gt(conn, gt_path: Path, sims) -> int:
+def evaluate_gt(conn, gt_path: Path, sims, attach_sim: float) -> int:
     rows, embs = load_qualifying(conn)
     gt = load_gt(gt_path)
     m, unmatched = match_gt(rows, gt)
@@ -165,9 +166,11 @@ def evaluate_gt(conn, gt_path: Path, sims) -> int:
     if len(m) < 2:
         print("[eval] not enough matched GT rows")
         return 1
+    genders = [r["gender"] for r in rows]
     for sim in sims:
         labels = cluster_once(embs, sim, cfg.DBSCAN_MIN_SAMPLES, cfg.MERGE_SIM)
-        print(f"  sim>={sim:.2f} | ", end="")
+        attach_noise(embs, labels, attach_sim, genders)
+        print(f"  sim>={sim:.2f} attach>={attach_sim} | ", end="")
         report_pairs(m, labels)
     return 0
 
@@ -192,6 +195,45 @@ def save_crops(rows) -> None:
         tw.crop(box).save(str(out), "JPEG", quality=90)
 
 
+def attach_noise(embs: np.ndarray, labels: np.ndarray, attach_sim: float,
+                 genders=None) -> int:
+    """两阶段第二段：把噪声脸吸附到平均相似度达标的簇。
+
+    - 平均链接（对簇内全体成员求均值），单点巧合无法吸附;
+    - 性别强反证：脸的性别与簇内多数性别明确不同 => 跳过;
+    - attach_sim <= 0 表示关闭。
+    返回吸附张数。
+    """
+    if not attach_sim or attach_sim <= 0:
+        return 0
+    noise_idx = np.where(labels == -1)[0]
+    cids = sorted({int(x) for x in labels} - {-1})
+    if not len(noise_idx) or not cids:
+        return 0
+    n = 0
+    for i in noise_idx:
+        best_c, best_s = None, -1.0
+        for c in cids:
+            idxs = np.where(labels == c)[0]
+            if genders is not None:
+                gme = genders[i]
+                cnt: dict = {}
+                for j in idxs:
+                    g = genders[j]
+                    if g:
+                        cnt[g] = cnt.get(g, 0) + 1
+                gmaj = max(cnt, key=cnt.get) if cnt else None
+                if gme and gmaj and gme != gmaj:
+                    continue
+            s = float(embs[idxs].mean(axis=0) @ embs[i])
+            if s > best_s:
+                best_c, best_s = c, s
+        if best_c is not None and best_s >= attach_sim:
+            labels[i] = best_c
+            n += 1
+    return n
+
+
 def min_pair_sim(embs: np.ndarray, idxs) -> float:
     m = embs[idxs]
     if len(m) < 2:
@@ -199,7 +241,7 @@ def min_pair_sim(embs: np.ndarray, idxs) -> float:
     return float((m @ m.T).min())
 
 
-def do_cluster(conn, sim: float) -> int:
+def do_cluster(conn, sim: float, attach_sim: float) -> int:
     rows, embs = load_qualifying(conn)
     print(f"qualifying faces: {len(rows)}")
     if len(rows) < 2:
@@ -207,6 +249,8 @@ def do_cluster(conn, sim: float) -> int:
         return 1
     t0 = time.perf_counter()
     labels = cluster_once(embs, sim, cfg.DBSCAN_MIN_SAMPLES, cfg.MERGE_SIM)
+    n_attach = attach_noise(embs, labels, attach_sim,
+                            [r["gender"] for r in rows])
 
     # 幂等重聚：清掉旧结果
     conn.execute("UPDATE faces SET cluster_id=NULL")
@@ -243,7 +287,8 @@ def do_cluster(conn, sim: float) -> int:
     print(f"clustered in {time.perf_counter() - t0:.1f}s | "
           f"persons={len(by_cluster)} noise={n_noise} "
           f"({n_noise / len(rows):.0%}) | sim>={sim} "
-          f"merge>={cfg.MERGE_SIM} min_samples={cfg.DBSCAN_MIN_SAMPLES}")
+          f"merge>={cfg.MERGE_SIM} min_samples={cfg.DBSCAN_MIN_SAMPLES} "
+          f"attach>={attach_sim} ({n_attach} 张噪声脸归簇)")
     print("next: python src/cluster_faces.py --review   # 生成复核页/裁剪图/命名表")
     return 0
 
@@ -251,7 +296,7 @@ def do_cluster(conn, sim: float) -> int:
 def face_cells(faces) -> list:
     cells = []
     for f in faces:
-        cap = (f"{html.escape(str(f['filename']))}<br>"
+        cap = (f"#{f['id']} {html.escape(str(f['filename']))}<br>"
                f"score {f['det_score']:.2f} / {f['face_size']:.0f}px"
                + (f" / {f['gender']} {f['age']:.0f}"
                   if f["age"] is not None else ""))
@@ -349,6 +394,68 @@ def apply_names(conn, path: Path) -> int:
     return 0
 
 
+def claim_faces(conn, name: str, ids_csv: str) -> int:
+    """人工收编：把指定 face_id 归入同名人物（无则新建），并维护 persons 表。"""
+    ids = [int(x) for x in ids_csv.split(",") if x.strip()]
+    if not ids:
+        print("no face ids given")
+        return 1
+    ph = ",".join("?" * len(ids))
+    rows = conn.execute(
+        f"SELECT id, cluster_id, embedding, det_score, face_size "
+        f"FROM faces WHERE id IN ({ph})", ids).fetchall()
+    if len(rows) != len(ids):
+        print(f"warn: only {len(rows)}/{len(ids)} face ids found")
+
+    prow = conn.execute(
+        "SELECT cluster_id FROM persons WHERE name=?", (name,)).fetchone()
+    if prow:
+        cid = prow["cluster_id"]
+    else:
+        nxt = max(
+            conn.execute("SELECT COALESCE(MAX(cluster_id),0) FROM faces").fetchone()[0],
+            conn.execute("SELECT COALESCE(MAX(cluster_id),0) FROM persons").fetchone()[0])
+        cid = nxt + 1
+
+    touched = {r["cluster_id"] for r in rows
+               if r["cluster_id"] is not None} - {cid}
+    for r in rows:
+        conn.execute("UPDATE faces SET cluster_id=? WHERE id=?", (cid, r["id"]))
+
+    def refresh_person(c: int, nm: str | None) -> None:
+        members = conn.execute(
+            """SELECT id, embedding, det_score, face_size FROM faces
+               WHERE cluster_id=?""", (c,)).fetchall()
+        if not members:
+            conn.execute("DELETE FROM persons WHERE cluster_id=?", (c,))
+            return
+        cent = np.vstack([np.frombuffer(m["embedding"], dtype=np.float32)
+                          for m in members]).mean(axis=0)
+        cent = cent / (np.linalg.norm(cent) + 1e-9)
+        rep = max(members, key=lambda m: (m["det_score"], m["face_size"]))
+        conn.execute(
+            """INSERT INTO persons(cluster_id, name, rep_face_id, face_count,
+                 centroid, updated_at)
+               VALUES(?,?,?,?,?,datetime('now'))
+               ON CONFLICT(cluster_id) DO UPDATE SET
+                 name=COALESCE(excluded.name, persons.name),
+                 rep_face_id=excluded.rep_face_id,
+                 face_count=excluded.face_count,
+                 centroid=excluded.centroid,
+                 updated_at=datetime('now')""",
+            (c, nm, rep["id"], len(members), cent.astype(np.float32).tobytes()))
+
+    refresh_person(cid, name)
+    for oc in touched:          # 被迁出的旧簇同步维护
+        refresh_person(oc, None)
+    conn.commit()
+    total = conn.execute(
+        "SELECT face_count FROM persons WHERE cluster_id=?", (cid,)).fetchone()[0]
+    print(f"claimed {len(rows)} face(s) -> #{cid} {name} (total {total} faces)")
+    print("next: python src/cluster_faces.py --review")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--scan", action="store_true", help="threshold sweep, read-only")
@@ -362,19 +469,26 @@ def main() -> int:
                     help="comma-separated sims for --scan, e.g. 0.5,0.55,0.6")
     ap.add_argument("--eval", type=str, default=None,
                     help="evaluate vs GT csv: gt_person,filename,det_score,face_size")
+    ap.add_argument("--attach", type=float, default=cfg.ATTACH_SIM,
+                    help=f"noise attach mean-sim threshold, <=0 disables "
+                         f"(default {cfg.ATTACH_SIM})")
+    ap.add_argument("--claim", nargs=2, metavar=("NAME", "FACE_IDS"),
+                    help="claim noise faces into a person: --claim 小明 12,13,40")
     args = ap.parse_args()
 
     conn = db.connect()
     db.init_db(conn)
     if args.apply:
         rc = apply_names(conn, Path(args.apply))
+    elif args.claim:
+        rc = claim_faces(conn, args.claim[0], args.claim[1])
     elif args.review:
         build_review(conn)
         rc = 0
     elif args.eval:
         sims = ([float(x) for x in args.sims.split(",")] if args.sims
                 else list(cfg.SCAN_SIMS))
-        rc = evaluate_gt(conn, Path(args.eval), sims)
+        rc = evaluate_gt(conn, Path(args.eval), sims, args.attach)
     elif args.scan:
         sims = ([float(x) for x in args.sims.split(",")] if args.sims
                 else list(cfg.SCAN_SIMS))
@@ -383,8 +497,9 @@ def main() -> int:
         rc = 0
     else:
         print(f"params: sim>={args.sim} | merge>={cfg.MERGE_SIM}, "
-              f"min_samples={cfg.DBSCAN_MIN_SAMPLES} (from config)")
-        rc = do_cluster(conn, args.sim)
+              f"min_samples={cfg.DBSCAN_MIN_SAMPLES}, "
+              f"attach>={args.attach} (attach<=0 关闭)")
+        rc = do_cluster(conn, args.sim, args.attach)
     conn.close()
     return rc
 
