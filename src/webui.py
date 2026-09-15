@@ -22,17 +22,32 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 import config as cfg
 import db
 
+import numpy as np
+
 THUMB_DIR = cfg.THUMBS_DIR
+SOLO_GID = -2             # 特殊组别"独立组"的保留 id (photos.person_id)
 MIME = {".jpg": "image/jpeg", ".jpeg": "image/jpeg",
         ".png": "image/png", ".webp": "image/webp"}
 
 
 def rand_group_name(conn) -> str:
-    for _ in range(50):
-        name = "G-" + str(random.randint(1000, 9999))
+    """G-{批次码}-{5位数字}; 批次码开发期固定 EE; 全量查重。"""
+    for _ in range(200):
+        num = str(random.randint(10 ** (cfg.GROUP_DIGITS - 1),
+                                 10 ** cfg.GROUP_DIGITS - 1))
+        name = "G-{}-{}".format(cfg.GROUP_BATCH, num)
         if not conn.execute("SELECT 1 FROM persons WHERE name=?", (name,)).fetchone():
             return name
-    return "G-" + str(random.randint(10000, 99999))
+    return "G-{}-{}".format(cfg.GROUP_BATCH, random.randint(
+        10 ** (cfg.GROUP_DIGITS - 1), 10 ** cfg.GROUP_DIGITS - 1))
+
+
+def migrate_legacy_group_names(conn) -> None:
+    """旧 4 位编号 (G-1703) 统一升位为 G-EE-01703。幂等。"""
+    conn.execute(
+        "UPDATE persons SET name = 'G-' || ? || '-0' || substr(name, 3, 4) "
+        "WHERE name GLOB 'G-[0-9][0-9][0-9][0-9]'", (cfg.GROUP_BATCH,))
+    conn.commit()
 
 
 def load_state(conn) -> dict:
@@ -53,7 +68,7 @@ def load_state(conn) -> dict:
     """).fetchall()
     groups = {p["id"]: {"id": p["id"], "name": p["name"] or "#" + str(p["id"]),
                         "faces": p["faces"], "photos": []} for p in persons}
-    noise, nonperson = [], []
+    noise, nonperson, solo = [], [], []
     for r in rows:
         uid = r["image_uid"] or "t" + str(r["id"])
         n_faces = r["n_faces"] or 0
@@ -67,16 +82,19 @@ def load_state(conn) -> dict:
             nonperson.append(item)
             continue
         gid = r["person_id"] if r["person_id"] is not None else r["maj_cluster"]
-        if gid is not None and gid in groups:
+        if gid == SOLO_GID:
+            solo.append(item)
+        elif gid is not None and gid in groups:
             groups[gid]["photos"].append(item)
         else:
             item["dangling"] = gid
             noise.append(item)
     return {"groups": [groups[k] for k in sorted(groups)], "noise": noise,
-            "nonperson": nonperson,
+            "nonperson": nonperson, "solo": solo,
             "stats": {"photos": len(rows),
                       "grouped": sum(len(g["photos"]) for g in groups.values()),
-                      "noise": len(noise), "nonperson": len(nonperson)}}
+                      "noise": len(noise), "nonperson": len(nonperson),
+                      "solo": len(solo)}}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -106,6 +124,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(500, {"error": str(e)})
             finally:
                 conn.close()
+        elif path == "/api/rand_name":
+            conn = db.connect()
+            try:
+                self._send(200, {"name": rand_group_name(conn)})
+            finally:
+                conn.close()
         elif path.startswith("/thumbs/"):
             f = THUMB_DIR / Path(path).name
             if f.exists() and f.suffix.lower() in MIME:
@@ -128,7 +152,12 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/move":
                 uids = [str(u) for u in body.get("uids", [])]
                 target = body.get("target")
-                pid = None if target in ("noise", None) else int(target)
+                if target == "solo":
+                    pid = SOLO_GID
+                elif target in ("noise", None):
+                    pid = None
+                else:
+                    pid = int(target)
                 if uids:
                     ph = ",".join("?" * len(uids))
                     conn.execute(
@@ -136,6 +165,9 @@ class Handler(BaseHTTPRequestHandler):
                         [pid] + uids)
                     conn.commit()
                 self._send(200, {"ok": True, "moved": len(uids)})
+            elif path == "/api/recommend":
+                self._send(200, recommend_groups(
+                    conn, [str(u) for u in body.get("uids", [])]))
             elif path == "/api/rename":
                 conn.execute("UPDATE persons SET name=? WHERE cluster_id=?",
                              (str(body.get("name", "")).strip(),
@@ -160,6 +192,60 @@ class Handler(BaseHTTPRequestHandler):
             self._send(500, {"error": str(e)})
         finally:
             conn.close()
+
+
+def recommend_groups(conn, uids) -> dict:
+    """按组特征(成员照片场景向量均值)为所选照片推荐 top-3 目标组。
+
+    组特征在每次调用时按当前内容重算 —— 即'内容状态更新时的抽象量化'。
+    所选照片已全部归属的组不参与推荐。
+    """
+    uidset = set(uids)
+    rows = conn.execute("""
+        SELECT p.id, p.image_uid, p.scene_emb, p.person_id,
+               (SELECT f.cluster_id FROM faces f
+                 WHERE f.photo_id = p.id AND f.cluster_id IS NOT NULL
+                 GROUP BY f.cluster_id
+                 ORDER BY COUNT(*) DESC, MAX(f.det_score) DESC LIMIT 1) AS maj
+        FROM photos p WHERE p.scene_emb IS NOT NULL
+    """).fetchall()
+    names = {r["cluster_id"]: (r["name"] or "")
+             for r in conn.execute("SELECT cluster_id, name FROM persons")}
+    sel, gsum, gcnt, g_uids = [], {}, {}, {}
+    for r in rows:
+        if r["scene_emb"] is None:
+            continue
+        e = np.frombuffer(r["scene_emb"], dtype=np.float16).astype(np.float32)
+        gid = r["person_id"] if r["person_id"] is not None else r["maj"]
+        grouped = gid is not None and gid in names
+        if r["image_uid"] in uidset:
+            sel.append(e)
+        if grouped:
+            acc = gsum.setdefault(gid, np.zeros_like(e))
+            acc += e
+            gcnt[gid] = gcnt.get(gid, 0) + 1
+            g_uids.setdefault(gid, set()).add(r["image_uid"])
+    if not sel:
+        return {"recs": []}
+    feat = np.vstack(sel).mean(axis=0)
+    n = np.linalg.norm(feat)
+    if n > 0:
+        feat = feat / n
+    recs = []
+    for gid, acc in gsum.items():
+        c = gcnt[gid]
+        if g_uids.get(gid, set()) >= uidset:
+            continue          # 所选照片已全部在该组
+        gf = acc / c
+        nf = np.linalg.norm(gf)
+        if nf == 0:
+            continue
+        gf = gf / nf
+        recs.append({"id": gid,
+                     "name": names.get(gid) or "#" + str(gid),
+                     "sim": round(float(feat @ gf), 3)})
+    recs.sort(key=lambda x: -x["sim"])
+    return {"recs": recs[:3]}
 
 
 PAGE = r"""<!doctype html>
@@ -297,6 +383,7 @@ function render() {
     (gr.name || '#' + gr.id) + ' <span class="meta">#' + gr.id + '</span>',
     gr.id, gr.photos, true)));
   poolsEl.innerHTML = '';
+  poolsEl.appendChild(section('独立组', 'solo', S.solo, true, 'pool'));
   poolsEl.appendChild(section('未分组 / 噪声', 'noise', S.noise, true, 'pool'));
   const det = el('details', 'pool');
   det.appendChild(el('summary', '',
@@ -310,13 +397,14 @@ function render() {
 function updateBar() {
   document.getElementById('stat').textContent =
     '已选 ' + SEL.size + ' 张 | 照片 ' + S.stats.photos + ' | 已分组 ' +
-    S.stats.grouped + ' | 噪声 ' + S.stats.noise + ' | 非人像 ' +
-    S.stats.nonperson;
+    S.stats.grouped + ' | 噪声 ' + S.stats.noise + ' | 独立组 ' +
+    S.stats.solo + ' | 非人像 ' + S.stats.nonperson;
 }
 async function move(uidsCsv, gid) {
   const uids = uidsCsv.split(',').filter(x => x);
   if (!uids.length) return;
-  const target = gid === 'noise' ? 'noise' : parseInt(gid, 10);
+  const target = gid === 'solo' ? 'solo'
+    : gid === 'noise' ? 'noise' : parseInt(gid, 10);
   await api('/api/move', {uids, target});
   SEL.clear();
   refresh();
@@ -332,7 +420,7 @@ async function renameGroup(gid, name) {
 }
 function randName() { return 'G-' + (1000 + Math.floor(Math.random() * 9000)); }
 
-function showMenu(x, y) {
+async function showMenu(x, y) {
   menu.innerHTML = '';
   const gids = new Set();
   SEL.forEach(uid => {
@@ -345,29 +433,61 @@ function showMenu(x, y) {
     menu.appendChild(d);
   };
   const sep = () => menu.appendChild(el('div', 'sep', ''));
-  add('🎲 本组随机改名', () => {
-    if (gids.size === 1) renameGroup([...gids][0], randName());
-    else alert('请只选择同一组内的图片后再随机改名');
+  add('🎲 本组随机改名', async () => {
+    if (gids.size !== 1) { alert('请只选择同一组内的图片后再随机改名'); return; }
+    const r = await (await fetch('/api/rand_name')).json();
+    await renameGroup([...gids][0], r.name);
   });
   if (SEL.size) {
-    add('➕ 新建组(随机名)并移入', async () => {
+    add('🔢 指定编号移入…', () => {
+      const code = prompt('输入目标组别编号 (如 EE-38560 或完整编号):');
+      if (!code) return;
+      const g = findGroupByCode(code);
+      if (!g) { alert('未找到该编号的组: ' + code); return; }
+      move([...SEL].join(','), g.id);
+    });
+    add('➕ 新建组(随机码)并移入', async () => {
       const r = await api('/api/new_group', {});
       await move([...SEL].join(','), r.id);
     });
-    S.groups.forEach(gr => {
-      if (!gids.has(String(gr.id)) || gids.size > 1)
-        add('➡ 移到: ' + (gr.name || '#' + gr.id),
-          () => move([...SEL].join(','), gr.id));
-    });
-    if (![...gids].includes('noise'))
-      add('↩ 移出组(未分组)', () => move([...SEL].join(','), 'noise'));
+    add('📦 移入独立组', () => move([...SEL].join(','), 'solo'));
+    add('↩ 移出组(未分组)', () => move([...SEL].join(','), 'noise'));
   }
+  const recBox = el('div', '',
+    '<div class="meta" style="padding:8px 12px">🎯 推荐移入计算中…</div>');
+  sep();
+  menu.appendChild(recBox);
   sep();
   add('🔄 刷新', refresh);
   add('✖ 取消选择', () => { SEL.clear(); renderSel(); });
   menu.classList.remove('hidden');
-  menu.style.left = Math.min(x, window.innerWidth - 240) + 'px';
-  menu.style.top = Math.min(y, window.innerHeight - 300) + 'px';
+  menu.style.left = Math.min(x, window.innerWidth - 260) + 'px';
+  menu.style.top = Math.min(y, window.innerHeight - 400) + 'px';
+  if (SEL.size) {
+    const r = await api('/api/recommend', {uids: [...SEL]});
+    const recWrap = el('div', '', '');
+    (r.recs || []).forEach(rec => {
+      const d = el('div', '', '🎯 移到: ' + (rec.name || ('#' + rec.id)) +
+        ' <span class="meta">(' + rec.sim + ')</span>');
+      d.addEventListener('click', () => {
+        hideMenu();
+        move([...SEL].join(','), rec.id);
+      });
+      recWrap.appendChild(d);
+    });
+    if (!(r.recs || []).length)
+      recWrap.appendChild(el('div', 'meta', '（暂无足够特征的推荐）'));
+    menu.insertBefore(recWrap, recBox);
+    recBox.remove();
+  }
+}
+function findGroupByCode(code) {
+  const norm = code.trim().toUpperCase().replace(/^G-/, '');
+  const cands = S.groups.filter(g => {
+    const n = (g.name || '').toUpperCase().replace(/^G-/, '');
+    return n === norm || n.endsWith('-' + norm);
+  });
+  return cands[0] || null;
 }
 function hideMenu() { menu.classList.add('hidden'); }
 document.addEventListener('click', e => {
@@ -503,6 +623,7 @@ def main() -> int:
 
     conn = db.connect()
     db.init_db(conn)
+    migrate_legacy_group_names(conn)
     if args.export:
         rc = export_assignments(conn, Path(args.export))
     elif args.import_assignments:

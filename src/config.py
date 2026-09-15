@@ -44,6 +44,8 @@ SCAN_SIMS = (0.60, 0.65, 0.70, 0.75, 0.80)   # --scan 扫描集（美颜域上�
 WEAK_LINK_SIM = 0.50      # 簇内最小成对相似度低于此值 => 弱链 ⚠️（疑似混合簇）
 FACES_DIR = DATA_DIR / "faces"               # 复核页用的人脸裁剪图
 WEBUI_PORT = 8765         # 人物复核工作台端口
+GROUP_BATCH = "EE"        # 组别批次码(两位大写字母, 开发期固定 EE)
+GROUP_DIGITS = 5          # 组别数字编码位数
 
 _IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 IMAGE_EXTS = sorted(_IMG_EXTS)
