@@ -278,6 +278,7 @@ summary{cursor:pointer;margin-bottom:8px;color:#aab}
 #menu div:hover{background:#3a4150}
 #menu .sep{height:1px;background:#3a3f49;padding:0;margin:4px 0;cursor:default}
 .selbox{position:absolute;border:1px solid #4da3ff;background:rgba(77,163,255,.15);z-index:50;pointer-events:none}
+.more{margin:8px 0;display:inline-block}
 </style></head>
 <body>
 <div class="bar">
@@ -362,7 +363,22 @@ function section(title, gid, photos, droppable, cls) {
     '<span class="gname">' + title + '</span> <span class="cnt">(' +
     photos.length + ' 张)</span>'));
   const grid = el('div', 'grid');
-  photos.forEach(p => grid.appendChild(card(p, gid)));
+  sec.appendChild(grid);
+  if (!photos.length) grid.appendChild(el('div', 'empty', '（空）'));
+  let shown = 0;
+  const PAGE_SIZE = 80;
+  const moreBtn = el('button', 'more', '');
+  moreBtn.style.display = 'none';
+  moreBtn.addEventListener('click', showMore);
+  const showMore = () => {
+    photos.slice(shown, shown + PAGE_SIZE).forEach(p => grid.appendChild(card(p, gid)));
+    shown = Math.min(shown + PAGE_SIZE, photos.length);
+    const rest = photos.length - shown;
+    moreBtn.style.display = rest > 0 ? '' : 'none';
+    moreBtn.textContent = '显示更多 (剩余 ' + rest + ')';
+  };
+  showMore();
+  sec.appendChild(moreBtn);
   if (!photos.length) grid.appendChild(el('div', 'empty', '（空）'));
   sec.appendChild(grid);
   if (droppable) {
@@ -389,7 +405,13 @@ function render() {
   det.appendChild(el('summary', '',
     '非人像 (' + S.nonperson.length + ') — 已登记数据库, 不参与人物复核'));
   const np = el('div', 'grid');
-  S.nonperson.forEach(p => np.appendChild(card(p, null)));
+  let npLoaded = false;
+  det.addEventListener('toggle', () => {
+    if (det.open && !npLoaded) {
+      S.nonperson.forEach(p => np.appendChild(card(p, null)));
+      npLoaded = true;
+    }
+  });
   det.appendChild(np);
   poolsEl.appendChild(det);
   updateBar();
