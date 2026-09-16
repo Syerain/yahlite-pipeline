@@ -99,6 +99,7 @@ def load_state(conn) -> dict:
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "ReviewUI/1.0"
+    protocol_version = "HTTP/1.1"   # keep-alive; 大 JSON 对浏览器 fetch 更友好
 
     def log_message(self, *args):
         pass
