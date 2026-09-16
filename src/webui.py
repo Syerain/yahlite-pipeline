@@ -53,11 +53,19 @@ def migrate_legacy_group_names(conn) -> None:
 
 def load_meta(conn) -> dict:
     """分组元信息 + 各池统计(不含照片明细, 响应保持 KB 级)。"""
-    persons = [{"id": r["cluster_id"], "name": r["name"] or "",
-                "faces": r["face_count"], "reviewed": bool(r["reviewed"])}
-               for r in conn.execute(
-                   "SELECT cluster_id, name, face_count, reviewed FROM persons "
-                   "ORDER BY cluster_id")]
+    persons = []
+    for r in conn.execute(
+            "SELECT cluster_id, name, face_count, reviewed FROM persons "
+            "ORDER BY cluster_id"):
+        name = r["name"] or ""
+        if not name:                    # 未分配组号 => 现场分配编码 (幂等)
+            name = rand_group_name(conn)
+            conn.execute("UPDATE persons SET name=? WHERE cluster_id=?",
+                         (name, r["cluster_id"]))
+        persons.append({"id": r["cluster_id"], "name": name,
+                        "faces": r["face_count"],
+                        "reviewed": bool(r["reviewed"])})
+    conn.commit()
     inner = """
         SELECT p.id, p.image_uid, p.thumb_path, p.person_id, p.has_person,
                (SELECT COUNT(*) FROM faces f WHERE f.photo_id = p.id) AS n_faces,
@@ -80,6 +88,15 @@ def load_meta(conn) -> dict:
     """).fetchone()
     reviewed = conn.execute(
         "SELECT COUNT(*) FROM persons WHERE reviewed = 1").fetchone()[0]
+    prev = {}
+    for r in conn.execute(
+            f"SELECT gid, thumb_path FROM ({inner}) "
+            "WHERE thumb_path IS NOT NULL ORDER BY gid, id"):
+        g = r["gid"]
+        if g is not None and g not in prev:
+            prev[g] = Path(r["thumb_path"]).name
+    for p in persons:
+        p["preview"] = prev.get(p["id"], "")
     stats = {"photos": row["total"], "grouped": row["grouped"] or 0,
              "noise": row["noise"] or 0, "solo": row["solo"] or 0,
              "nonperson": row["nonperson"] or 0, "reviewed": reviewed}
@@ -453,6 +470,8 @@ summary{cursor:pointer;margin-bottom:8px;color:#aab}
 #fwlist div{padding:6px 10px;font-size:12px;border-bottom:1px solid #333;display:flex;justify-content:space-between;gap:6px;align-items:center}
 #fwlist button{padding:2px 6px;font-size:11px}
 #fwlist .rname{word-break:break-all}
+#fwpv{position:fixed;z-index:180;pointer-events:none;background:#000;border:1px solid #555;border-radius:6px;padding:4px;box-shadow:0 8px 24px rgba(0,0,0,.6)}
+#fwpv img{width:240px;display:block;border-radius:4px}
 </style></head>
 <body>
 <div class="bar">
@@ -468,6 +487,7 @@ summary{cursor:pointer;margin-bottom:8px;color:#aab}
   <div id="fwhead">✅ 已确认复核 (<span id="fwcnt">0</span>)<span id="fwmin" style="float:right;cursor:pointer">—</span></div>
   <div id="fwlist"></div>
 </div>
+<div id="fwpv" class="hidden"></div>
 <div id="menu" class="hidden"></div>
 <div class="meta">操作: 单击选中 / Ctrl+单击加选 / 空白处拖框多选 / 右键菜单(随机改名·新建组·移动) / 拖拽卡片到组头换组 / 拖到"未分组"移出</div>
 <script>
@@ -703,6 +723,21 @@ function renderFloatwin(conf) {
       refresh();
     });
     d.append(sp, b);
+    d.addEventListener('mouseenter', () => {
+      if (!g.preview) return;
+      const pv = document.getElementById('fwpv');
+      pv.innerHTML = '';
+      const im = document.createElement('img');
+      im.src = 'thumbs/' + g.preview;
+      pv.appendChild(im);
+      pv.classList.remove('hidden');
+      const r = d.getBoundingClientRect();
+      pv.style.top = Math.max(8, r.top - 60) + 'px';
+      pv.style.left = Math.max(8, r.left - 258) + 'px';
+    });
+    d.addEventListener('mouseleave', () => {
+      document.getElementById('fwpv').classList.add('hidden');
+    });
     list.appendChild(d);
   });
 }
