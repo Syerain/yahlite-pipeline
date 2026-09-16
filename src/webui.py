@@ -54,9 +54,9 @@ def migrate_legacy_group_names(conn) -> None:
 def load_meta(conn) -> dict:
     """分组元信息 + 各池统计(不含照片明细, 响应保持 KB 级)。"""
     persons = [{"id": r["cluster_id"], "name": r["name"] or "",
-                "faces": r["face_count"]}
+                "faces": r["face_count"], "reviewed": bool(r["reviewed"])}
                for r in conn.execute(
-                   "SELECT cluster_id, name, face_count FROM persons "
+                   "SELECT cluster_id, name, face_count, reviewed FROM persons "
                    "ORDER BY cluster_id")]
     inner = """
         SELECT p.id, p.image_uid, p.thumb_path, p.person_id, p.has_person,
@@ -629,16 +629,18 @@ function groupSection(g) {
     '<div class="files"></div>' +
     '<div class="rstate">' + (g.reviewed ? '已复核 ✅' : '未复核') + '</div>';
   const b1 = el('button', '', '✅ 确认复核');
-  b1.addEventListener('click', async () => {
-    await api('/api/confirm', {id: g.id, reviewed: 1});
-    await refresh();
+  b1.addEventListener('click', () => {
+    api('/api/confirm', {id: g.id, reviewed: 1})
+      .then(() => refresh())
+      .catch(e => alert('确认复核失败: ' + e.message));
   });
   const b2 = el('button', '', '🗑 删除组');
-  b2.addEventListener('click', async () => {
+  b2.addEventListener('click', () => {
     if (!confirm('删除组 #' + g.id + ' (' + (g.name || '未命名') +
         ')?\\n成员将全部归入噪声, 可重新拖入。')) return;
-    await api('/api/del_group', {id: g.id});
-    await refresh();
+    api('/api/del_group', {id: g.id})
+      .then(() => refresh())
+      .catch(e => alert('删除组失败: ' + e.message));
   });
   info.append(b1, b2);
   sec.appendChild(info);
