@@ -108,6 +108,8 @@ def scene_pair(conn, labels: np.ndarray, rows, pair_sim: float) -> int:
 def scene_attach(conn, labels: np.ndarray, rows) -> int:
     """紧套图 must-link: 单脸照片的噪声脸, 其套图若已有唯一簇证据 => 归入。
 
+    安全阀: 该脸与簇内成员的最大人脸相似度须 >= FACE_FLOOR —— 同背景不同人
+    (双人照/同屋不同模特)仅靠场景证据会误吸, 人脸下限兜底。
     多脸照片只有在"全部脸同簇"时才算证据 —— 同图双人(如 p7/p8)不会误吸。
     返回吸附张数。
     """
@@ -128,9 +130,20 @@ def scene_attach(conn, labels: np.ndarray, rows) -> int:
     for pid, idxs in by_photo.items():
         if len(idxs) != 1:          # 只吸附单脸照片(双人照留给人工 --claim)
             continue
+        i = idxs[0]
+        if int(labels[i]) != -1:
+            continue
         sid = setid.get(pid)
         ev = set_ev.get(sid) if sid is not None else None
-        if ev and len(ev) == 1 and int(labels[idxs[0]]) == -1:
-            labels[idxs[0]] = next(iter(ev))
-            n += 1
+        if not ev or len(ev) != 1:
+            continue
+        target = next(iter(ev))
+        e = np.frombuffer(rows[i]["embedding"], dtype=np.float32)
+        midx = [j for j, lab in enumerate(labels) if int(lab) == target]
+        best = max(float(e @ np.frombuffer(rows[j]["embedding"], dtype=np.float32))
+                   for j in midx)
+        if best < cfg.FACE_FLOOR:
+            continue
+        labels[i] = target
+        n += 1
     return n

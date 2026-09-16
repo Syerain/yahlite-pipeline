@@ -23,11 +23,12 @@ import config as cfg
 import db
 
 import numpy as np
+from sklearn.cluster import DBSCAN
 
 THUMB_DIR = cfg.THUMBS_DIR
 SOLO_GID = -2             # 特殊组别"独立组"的保留 id (photos.person_id)
-MIME = {".jpg": "image/jpeg", ".jpeg": "image/jpeg",
-        ".png": "image/png", ".webp": "image/webp"}
+MIME = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+        ".webp": "image/webp", ".gif": "image/gif"}
 
 
 def rand_group_name(conn) -> str:
@@ -170,6 +171,22 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, {"name": rand_group_name(conn)})
             finally:
                 conn.close()
+        elif path.startswith("/image/"):
+            uid = path.rsplit("/", 1)[1]
+            conn = db.connect()
+            try:
+                r = conn.execute("SELECT path FROM photos WHERE image_uid=?",
+                                 (uid,)).fetchone()
+                f = Path(r["path"]) if r and r["path"] else None
+                if f and f.exists():
+                    ext = f.suffix.lower()
+                    self._send(200, f.read_bytes(),
+                               MIME.get(ext, "application/octet-stream"),
+                               cache="max-age=31536000, immutable")
+                else:
+                    self._send(404, {"error": "not found"})
+            finally:
+                conn.close()
         elif path.startswith("/thumbs/"):
             f = THUMB_DIR / Path(path).name
             if f.exists() and f.suffix.lower() in MIME:
@@ -207,6 +224,10 @@ class Handler(BaseHTTPRequestHandler):
                         [pid] + uids)
                     conn.commit()
                 self._send(200, {"ok": True, "moved": len(uids)})
+            elif path == "/api/split":
+                gid = int(body["gid"])
+                sim = float(body.get("sim", 0.75))
+                self._send(200, split_group(conn, gid, sim))
             elif path == "/api/recommend":
                 self._send(200, recommend_groups(
                     conn, [str(u) for u in body.get("uids", [])]))
@@ -290,6 +311,73 @@ def recommend_groups(conn, uids) -> dict:
     return {"recs": recs[:3]}
 
 
+def split_group(conn, gid: int, sim: float) -> dict:
+    """混合簇拆分: 对组内人脸做严格阈值重聚类(ms=2), 每个子簇建新人物。
+
+    拆分噪声脸保留在原组(原组名与人设不变); 各照片归属按其脸的多数最终簇。
+    """
+    faces = conn.execute(
+        "SELECT id, photo_id, embedding, det_score FROM faces "
+        "WHERE cluster_id=?", (gid,)).fetchall()
+    if len(faces) < 3:
+        return {"ok": False, "error": "组内合格脸不足 3 张"}
+    E = np.vstack([np.frombuffer(f["embedding"], dtype=np.float32)
+                   for f in faces])
+    eps = (2.0 - 2.0 * sim) ** 0.5
+    labels = DBSCAN(eps=eps, min_samples=2,
+                    metric="euclidean", n_jobs=-1).fit_predict(E)
+    subs = sorted({int(x) for x in labels} - {-1})
+    photo_ids = list({f["photo_id"] for f in faces})
+
+    nxt = max(conn.execute("SELECT COALESCE(MAX(cluster_id),0) FROM faces")
+              .fetchone()[0],
+              conn.execute("SELECT COALESCE(MAX(cluster_id),0) FROM persons")
+              .fetchone()[0])
+    new_groups = []
+    for sub in subs:
+        nxt += 1
+        cid = nxt
+        mem_idx = [i for i, l in enumerate(labels) if int(l) == sub]
+        name = rand_group_name(conn)
+        cent = E[mem_idx].mean(axis=0)
+        cent = cent / (np.linalg.norm(cent) + 1e-9)
+        members = [faces[i] for i in mem_idx]
+        rep = max(members, key=lambda m: (m["det_score"], m["face_size"]))
+        conn.execute(
+            """INSERT INTO persons(cluster_id, name, rep_face_id, face_count,
+                 centroid, updated_at)
+               VALUES(?,?,?,?,?,datetime('now'))""",
+            (cid, name, rep["id"], len(members),
+             cent.astype(np.float32).tobytes()))
+        for i in mem_idx:
+            conn.execute("UPDATE faces SET cluster_id=? WHERE id=?",
+                         (cid, faces[i]["id"]))
+        new_groups.append({"id": cid, "name": name, "faces": len(members)})
+
+    # 各照片归属: 其脸的多数最终簇(拆分噪声脸视为留在原组)
+    for pid in photo_ids:
+        fl = conn.execute(
+            "SELECT cluster_id FROM faces WHERE photo_id=?", (pid,)).fetchall()
+        cnt: dict = {}
+        for f in fl:
+            c = f["cluster_id"] if f["cluster_id"] is not None else gid
+            cnt[c] = cnt.get(c, 0) + 1
+        best = max(cnt, key=cnt.get)
+        conn.execute("UPDATE photos SET person_id=? WHERE id=?", (best, pid))
+
+    # 原组维护: 若已无脸则删行, 否则更新计数
+    rem = conn.execute("SELECT COUNT(*) FROM faces WHERE cluster_id=?",
+                       (gid,)).fetchone()[0]
+    if rem == 0:
+        conn.execute("DELETE FROM persons WHERE cluster_id=?", (gid,))
+    else:
+        conn.execute("UPDATE persons SET face_count=?, updated_at=datetime('now') "
+                     "WHERE cluster_id=?", (rem, gid))
+    conn.commit()
+    return {"ok": True, "new_groups": new_groups,
+            "residual": rem, "total_faces": len(faces)}
+
+
 PAGE = r"""<!doctype html>
 <html><head><meta charset="utf-8"><title>人物复核工作台</title>
 <style>
@@ -321,6 +409,11 @@ summary{cursor:pointer;margin-bottom:8px;color:#aab}
 #menu .sep{height:1px;background:#3a3f49;padding:0;margin:4px 0;cursor:default}
 .selbox{position:absolute;border:1px solid #4da3ff;background:rgba(77,163,255,.15);z-index:50;pointer-events:none}
 .more{margin:8px 0;display:inline-block}
+.overlay{position:fixed;inset:0;background:rgba(0,0,0,.88);z-index:200;display:flex;flex-direction:column;align-items:center;justify-content:center}
+.overlay img{max-width:92vw;max-height:80vh;border-radius:8px;box-shadow:0 10px 40px rgba(0,0,0,.6)}
+.pvbar{margin-top:10px;color:#ccc;font-size:13px;word-break:break-all;max-width:90vw;text-align:center}
+.pvbtns{margin-top:10px}
+.flash{background:#233324 !important}
 </style></head>
 <body>
 <div class="bar">
@@ -504,7 +597,7 @@ async function move(uidsCsv, gid) {
     : gid === 'noise' ? 'noise' : parseInt(gid, 10);
   await api('/api/move', {uids, target});
   SEL.clear();
-  refresh();
+  await refresh();
 }
 async function newGroup(moveAfter) {
   const r = await api('/api/new_group', {});
@@ -538,6 +631,7 @@ async function showMenu(x, y) {
     await renameGroup([...gids][0], r.name);
   });
   if (SEL.size) {
+    add('🔍 预览大图', () => showPreview());
     add('🔢 指定编号移入…', () => {
       const code = prompt('输入目标组别编号 (如 EE-38560 或完整编号):');
       if (!code) return;
@@ -548,9 +642,27 @@ async function showMenu(x, y) {
     add('➕ 新建组(随机码)并移入', async () => {
       const r = await api('/api/new_group', {});
       await move([...SEL].join(','), r.id);
+      const sec = sectEl(String(r.id));
+      if (sec) {
+        sec.scrollIntoView({behavior: 'smooth', block: 'center'});
+        sec.classList.add('flash');
+        setTimeout(() => sec.classList.remove('flash'), 1600);
+      }
     });
     add('📦 移入独立组', () => move([...SEL].join(','), 'solo'));
     add('↩ 移出组(未分组)', () => move([...SEL].join(','), 'noise'));
+    if (gids.size === 1)
+      add('✂ 拆分此组(严格重聚类 0.75)', async () => {
+        const gid = Number([...gids][0]);
+        if (!confirm('对组 #' + gid + ' 按相似度 0.75 严格重聚类并拆分子组?\\n' +
+            '拆分噪声脸将留在原组(组名保留)。')) return;
+        const r = await api('/api/split', {gid, sim: 0.75});
+        if (!r.ok) { alert('拆分失败: ' + (r.error || '')); return; }
+        alert('拆分完成: 新建 ' + (r.new_groups || []).length +
+              ' 组, 原组剩余 ' + r.residual + ' 张脸');
+        SEL.clear();
+        await refresh();
+      });
   }
   const recBox = el('div', '',
     '<div class="meta" style="padding:8px 12px">🎯 推荐移入计算中…</div>');
@@ -587,6 +699,47 @@ function findGroupByCode(code) {
     return n === norm || n.endsWith('-' + norm);
   });
   return cands[0] || null;
+}
+function showPreview() {
+  const uids = [...SEL];
+  if (!uids.length) return;
+  let idx = 0;
+  const ov = el('div', 'overlay');
+  const img = document.createElement('img');
+  const bar = el('div', 'pvbar', '');
+  const btns = el('div', 'pvbtns');
+  const prev = el('button', '', '◀ 上一张');
+  const next = el('button', '', '下一张 ▶');
+  const close = el('button', '', '关闭 (Esc)');
+  const setIdx = () => {
+    const uid = uids[idx];
+    img.src = '/image/' + uid;
+    const c = document.querySelector('.card[data-uid="' + uid + '"] .cap');
+    bar.textContent = c ? c.textContent : uid;
+    prev.style.visibility = idx > 0 ? 'visible' : 'hidden';
+    next.style.visibility = idx < uids.length - 1 ? 'visible' : 'hidden';
+  };
+  prev.addEventListener('click', ev => {
+    ev.stopPropagation();
+    idx = Math.max(0, idx - 1); setIdx();
+  });
+  next.addEventListener('click', ev => {
+    ev.stopPropagation();
+    idx = Math.min(uids.length - 1, idx + 1); setIdx();
+  });
+  close.addEventListener('click', ev => { ev.stopPropagation(); ov.remove(); });
+  btns.append(prev, next, close);
+  ov.append(img, bar, btns);
+  ov.addEventListener('click', () => ov.remove());
+  document.body.appendChild(ov);
+  setIdx();
+  const esc = ev => {
+    if (ev.key === 'Escape') {
+      ov.remove();
+      document.removeEventListener('keydown', esc);
+    }
+  };
+  document.addEventListener('keydown', esc);
 }
 function hideMenu() { menu.classList.add('hidden'); }
 document.addEventListener('click', e => {
