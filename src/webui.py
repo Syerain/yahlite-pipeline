@@ -141,6 +141,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", cache)
         self.end_headers()
         self.wfile.write(data)
+        try:
+            with open(Path(cfg.LOGS_DIR) / "webui.log", "a",
+                      encoding="utf-8") as f:
+                f.write(f"{self.command} {self.path} -> {code}\n")
+        except Exception:
+            pass
 
     def do_GET(self):
         path = unquote(urlparse(self.path).path)
@@ -440,7 +446,9 @@ async function api(path, body) {
   const r = await fetch(path, {method: 'POST', cache: 'no-store',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify(body || {})});
-  return await r.json();
+  const j = await r.json();
+  if (!r.ok || j.error) throw new Error(j.error || ('HTTP ' + r.status));
+  return j;
 }
 async function refresh() {
   try {
@@ -621,7 +629,11 @@ async function showMenu(x, y) {
   });
   const add = (label, fn) => {
     const d = el('div', '', label);
-    d.addEventListener('click', () => { hideMenu(); fn(); });
+    d.addEventListener('click', () => {
+      hideMenu();
+      Promise.resolve(fn()).catch(e =>
+        alert('操作失败: ' + (e && e.message ? e.message : e)));
+    });
     menu.appendChild(d);
   };
   const sep = () => menu.appendChild(el('div', 'sep', ''));
