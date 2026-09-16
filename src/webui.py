@@ -822,12 +822,6 @@ async function showMenu(x, y) {
     add('➕ 新建组(随机码)并移入', async () => {
       const r = await api('/api/new_group', {});
       await move([...SEL].join(','), r.id);
-      const sec = sectEl(String(r.id));
-      if (sec) {
-        sec.scrollIntoView({behavior: 'smooth', block: 'center'});
-        sec.classList.add('flash');
-        setTimeout(() => sec.classList.remove('flash'), 1600);
-      }
     });
     add('📦 移入独立组', () => move([...SEL].join(','), 'solo'));
     add('↩ 移出组(未分组)', () => move([...SEL].join(','), 'noise'));
