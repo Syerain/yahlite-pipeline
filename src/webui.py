@@ -13,7 +13,7 @@ import random
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import csv
 
@@ -50,51 +50,78 @@ def migrate_legacy_group_names(conn) -> None:
     conn.commit()
 
 
-def load_state(conn) -> dict:
+def load_meta(conn) -> dict:
+    """分组元信息 + 各池统计(不含照片明细, 响应保持 KB 级)。"""
     persons = [{"id": r["cluster_id"], "name": r["name"] or "",
                 "faces": r["face_count"]}
                for r in conn.execute(
                    "SELECT cluster_id, name, face_count FROM persons "
                    "ORDER BY cluster_id")]
-    rows = conn.execute("""
-        SELECT p.id, p.image_uid, p.filename, p.thumb_path, p.person_id,
-               p.has_person, p.person_score, p.width, p.height,
+    inner = """
+        SELECT p.id, p.image_uid, p.thumb_path, p.person_id, p.has_person,
                (SELECT COUNT(*) FROM faces f WHERE f.photo_id = p.id) AS n_faces,
                (SELECT f.cluster_id FROM faces f
                  WHERE f.photo_id = p.id AND f.cluster_id IS NOT NULL
                  GROUP BY f.cluster_id
-                 ORDER BY COUNT(*) DESC, MAX(f.det_score) DESC LIMIT 1) AS maj_cluster
-        FROM photos p ORDER BY p.id
-    """).fetchall()
-    groups = {p["id"]: {"id": p["id"], "name": p["name"] or "#" + str(p["id"]),
-                        "faces": p["faces"], "photos": []} for p in persons}
-    noise, nonperson, solo = [], [], []
+                 ORDER BY COUNT(*) DESC, MAX(f.det_score) DESC LIMIT 1) AS gid
+        FROM photos p
+    """
+    row = conn.execute(f"""
+        SELECT COUNT(*) AS total,
+          SUM(CASE WHEN gid IS NOT NULL AND gid != -2 THEN 1 ELSE 0 END) AS grouped,
+          SUM(CASE WHEN gid IS NULL AND (n_faces > 0
+               OR COALESCE(has_person, 0) = 1) THEN 1 ELSE 0 END) AS noise,
+          SUM(CASE WHEN gid = -2 THEN 1 ELSE 0 END) AS solo,
+          SUM(CASE WHEN gid IS NULL AND NOT (n_faces > 0
+               OR COALESCE(has_person, 0) = 1) THEN 1 ELSE 0 END) AS nonperson
+        FROM ({inner})
+    """).fetchone()
+    stats = {"photos": row["total"], "grouped": row["grouped"] or 0,
+             "noise": row["noise"] or 0, "solo": row["solo"] or 0,
+             "nonperson": row["nonperson"] or 0}
+    return {"groups": persons, "stats": stats}
+
+
+def photos_page(conn, pool: str, page: int) -> dict:
+    """按池分页返回照片明细 (每页 80 张, 响应 ~25KB)。"""
+    size = 80
+    inner = """
+        SELECT p.id, p.image_uid, p.filename, p.thumb_path,
+               p.person_id, p.has_person, p.person_score, p.width, p.height,
+               (SELECT COUNT(*) FROM faces f WHERE f.photo_id = p.id) AS n_faces,
+               (SELECT f.cluster_id FROM faces f
+                 WHERE f.photo_id = p.id AND f.cluster_id IS NOT NULL
+                 GROUP BY f.cluster_id
+                 ORDER BY COUNT(*) DESC, MAX(f.det_score) DESC LIMIT 1) AS gid
+        FROM photos p
+    """
+    if pool == "solo":
+        where, args = "gid = -2", []
+    elif pool == "noise":
+        where = ("gid IS NULL AND (n_faces > 0 "
+                 "OR COALESCE(has_person, 0) = 1)")
+        args = []
+    elif pool == "nonperson":
+        where = ("gid IS NULL AND NOT (n_faces > 0 "
+                 "OR COALESCE(has_person, 0) = 1)")
+        args = []
+    else:
+        where = "gid = ?"
+        args = [int(pool)]
+    total = conn.execute(
+        f"SELECT COUNT(*) FROM ({inner}) WHERE {where}", args).fetchone()[0]
+    rows = conn.execute(
+        f"SELECT * FROM ({inner}) WHERE {where} ORDER BY id LIMIT ? OFFSET ?",
+        args + [size, page * size]).fetchall()
+    photos = []
     for r in rows:
-        uid = r["image_uid"] or "t" + str(r["id"])
-        n_faces = r["n_faces"] or 0
-        hp = bool(r["has_person"]) if r["has_person"] is not None else n_faces > 0
-        is_person = n_faces > 0 or hp
-        item = {"uid": uid, "file": r["filename"],
-                "thumb": Path(r["thumb_path"]).name if r["thumb_path"] else "",
-                "faces": n_faces, "score": r["person_score"],
-                "w": r["width"], "h": r["height"]}
-        if not is_person:
-            nonperson.append(item)
-            continue
-        gid = r["person_id"] if r["person_id"] is not None else r["maj_cluster"]
-        if gid == SOLO_GID:
-            solo.append(item)
-        elif gid is not None and gid in groups:
-            groups[gid]["photos"].append(item)
-        else:
-            item["dangling"] = gid
-            noise.append(item)
-    return {"groups": [groups[k] for k in sorted(groups)], "noise": noise,
-            "nonperson": nonperson, "solo": solo,
-            "stats": {"photos": len(rows),
-                      "grouped": sum(len(g["photos"]) for g in groups.values()),
-                      "noise": len(noise), "nonperson": len(nonperson),
-                      "solo": len(solo)}}
+        photos.append({"uid": r["image_uid"] or "t" + str(r["id"]),
+                       "file": r["filename"],
+                       "thumb": Path(r["thumb_path"]).name
+                       if r["thumb_path"] else "",
+                       "faces": r["n_faces"], "score": r["person_score"],
+                       "w": r["width"], "h": r["height"]})
+    return {"photos": photos, "total": total, "page": page}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -121,7 +148,18 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/state":
             conn = db.connect()
             try:
-                self._send(200, load_state(conn))
+                self._send(200, load_meta(conn))
+            except Exception as e:
+                self._send(500, {"error": str(e)})
+            finally:
+                conn.close()
+        elif path == "/api/photos":
+            qs = parse_qs(urlparse(self.path).query)
+            pool = qs.get("pool", ["noise"])[0]
+            page = int(qs.get("page", ["0"])[0])
+            conn = db.connect()
+            try:
+                self._send(200, photos_page(conn, pool, page))
             except Exception as e:
                 self._send(500, {"error": str(e)})
             finally:
@@ -297,7 +335,10 @@ summary{cursor:pointer;margin-bottom:8px;color:#aab}
 <div id="menu" class="hidden"></div>
 <div class="meta">操作: 单击选中 / Ctrl+单击加选 / 空白处拖框多选 / 右键菜单(随机改名·新建组·移动) / 拖拽卡片到组头换组 / 拖到"未分组"移出</div>
 <script>
-let S = null, SEL = new Set();
+let S = null;                       // {groups, stats} — 仅元信息
+let SEL = new Set();
+const SECT = {};                    // gid -> {photos, total, page, done, loading}
+const PAGE_SIZE = 80;
 const board = document.getElementById('groups');
 const poolsEl = document.getElementById('pools');
 const menu = document.getElementById('menu');
@@ -313,7 +354,12 @@ async function refresh() {
     const r = await fetch('/api/state', {cache: 'no-store'});
     if (!r.ok) throw new Error('http ' + r.status);
     S = await r.json();
+    for (const k in SECT) delete SECT[k];
+    SEL.clear();
     render();
+    S.groups.forEach(g => loadMore(String(g.id)));
+    loadMore('solo');
+    loadMore('noise');
   } catch (e) {
     const st = document.getElementById('stat');
     if (st) st.textContent = '⚠ 服务未响应, 2 秒后自动重试… (确认 python src/webui.py 在运行)';
@@ -326,16 +372,13 @@ function el(tag, cls, html) {
   if (html != null) d.innerHTML = html;
   return d;
 }
-function findPhoto(uid) {
-  for (const g of S.groups) {
-    const p = g.photos.find(x => x.uid === uid);
-    if (p) return {p, gid: g.id};
-  }
-  const p = S.noise.find(x => x.uid === uid);
-  if (p) return {p, gid: 'noise'};
-  const q = S.nonperson.find(x => x.uid === uid);
-  if (q) return {p: q, gid: null};
-  return null;
+function sectState(gid) {
+  if (!SECT[gid]) SECT[gid] = {photos: [], total: 0, page: 0,
+                               done: false, loading: false};
+  return SECT[gid];
+}
+function sectEl(gid) {
+  return document.querySelector('section[data-gid="' + gid + '"]');
 }
 function card(p, gid) {
   const d = el('div', 'card' + (SEL.has(p.uid) ? ' sel' : ''));
@@ -368,63 +411,83 @@ function renderSel() {
     c => c.classList.toggle('sel', SEL.has(c.dataset.uid)));
   updateBar();
 }
-function section(title, gid, photos, droppable, cls) {
+function section(gid, title, cls) {
   const sec = el('section', 'group ' + (cls || ''));
   sec.dataset.gid = gid;
   sec.appendChild(el('div', 'ghead',
-    '<span class="gname">' + title + '</span> <span class="cnt">(' +
-    photos.length + ' 张)</span>'));
+    '<span class="gname">' + title + '</span> <span class="cnt"></span>'));
   const grid = el('div', 'grid');
   sec.appendChild(grid);
-  if (!photos.length) grid.appendChild(el('div', 'empty', '（空）'));
-  let shown = 0;
-  const PAGE_SIZE = 80;
   const moreBtn = el('button', 'more', '');
   moreBtn.style.display = 'none';
-  moreBtn.addEventListener('click', showMore);
-  const showMore = () => {
-    photos.slice(shown, shown + PAGE_SIZE).forEach(p => grid.appendChild(card(p, gid)));
-    shown = Math.min(shown + PAGE_SIZE, photos.length);
-    const rest = photos.length - shown;
-    moreBtn.style.display = rest > 0 ? '' : 'none';
-    moreBtn.textContent = '显示更多 (剩余 ' + rest + ')';
-  };
-  showMore();
+  moreBtn.addEventListener('click', () => loadMore(gid));
   sec.appendChild(moreBtn);
-  if (!photos.length) grid.appendChild(el('div', 'empty', '（空）'));
-  sec.appendChild(grid);
-  if (droppable) {
-    sec.addEventListener('dragover', e => {
-      e.preventDefault(); sec.classList.add('over');
-    });
-    sec.addEventListener('dragleave', () => sec.classList.remove('over'));
-    sec.addEventListener('drop', e => {
-      e.preventDefault(); sec.classList.remove('over');
-      move(e.dataTransfer.getData('text/plain'), gid);
-    });
-  }
+  sec.addEventListener('dragover', e => {
+    e.preventDefault(); sec.classList.add('over');
+  });
+  sec.addEventListener('dragleave', () => sec.classList.remove('over'));
+  sec.addEventListener('drop', e => {
+    e.preventDefault(); sec.classList.remove('over');
+    move(e.dataTransfer.getData('text/plain'), gid);
+  });
   return sec;
+}
+async function loadMore(gid) {
+  const st = sectState(gid);
+  if (st.done || st.loading) return;
+  st.loading = true;
+  const sec = sectEl(gid);
+  try {
+    const r = await fetch('/api/photos?pool=' + encodeURIComponent(gid) +
+      '&page=' + st.page, {cache: 'no-store'});
+    if (!r.ok) throw new Error('http ' + r.status);
+    const d = await r.json();
+    const grid = sec.querySelector('.grid');
+    d.photos.forEach(p => grid.appendChild(card(p, String(gid))));
+    st.photos = st.photos.concat(d.photos);
+    st.page += 1;
+    st.total = d.total;
+    st.done = st.photos.length >= d.total;
+    if (d.total === 0) grid.appendChild(el('div', 'empty', '（空）'));
+  } catch (e) {
+    st.done = false;
+    const grid = sec && sec.querySelector('.grid');
+    if (grid) grid.appendChild(el('div', 'empty', '⚠ 加载失败, 点"显示更多"重试'));
+  } finally {
+    st.loading = false;
+    updateMore(gid);
+    const cnt = sec && sec.querySelector('.cnt');
+    if (cnt) cnt.textContent = '(' + st.total + ' 张)';
+    updateBar();
+  }
+}
+function updateMore(gid) {
+  const sec = sectEl(gid);
+  if (!sec) return;
+  const st = sectState(gid);
+  const moreBtn = sec.querySelector('.more');
+  if (!moreBtn) return;
+  const rest = st.total - st.photos.length;
+  moreBtn.style.display = (!st.done && rest > 0) ? '' : 'none';
+  moreBtn.textContent = (st.loading ? '加载中…' : '显示更多') +
+    ' (剩余 ' + rest + ')';
 }
 function render() {
   board.innerHTML = '';
-  S.groups.forEach(gr => board.appendChild(section(
-    (gr.name || '#' + gr.id) + ' <span class="meta">#' + gr.id + '</span>',
-    gr.id, gr.photos, true)));
+  S.groups.forEach(g => board.appendChild(section(
+    String(g.id), (g.name || '#' + g.id) + ' <span class="meta">#' +
+    g.id + '</span>')));
   poolsEl.innerHTML = '';
-  poolsEl.appendChild(section('独立组', 'solo', S.solo, true, 'pool'));
-  poolsEl.appendChild(section('未分组 / 噪声', 'noise', S.noise, true, 'pool'));
+  poolsEl.appendChild(section('solo', '独立组', 'pool'));
+  poolsEl.appendChild(section('noise', '未分组 / 噪声', 'pool'));
   const det = el('details', 'pool');
   det.appendChild(el('summary', '',
-    '非人像 (' + S.nonperson.length + ') — 已登记数据库, 不参与人物复核'));
+    '非人像 — 已登记数据库, 不参与人物复核'));
   const np = el('div', 'grid');
-  let npLoaded = false;
-  det.addEventListener('toggle', () => {
-    if (det.open && !npLoaded) {
-      S.nonperson.forEach(p => np.appendChild(card(p, null)));
-      npLoaded = true;
-    }
-  });
   det.appendChild(np);
+  det.addEventListener('toggle', () => {
+    if (det.open) loadMore('nonperson');
+  });
   poolsEl.appendChild(det);
   updateBar();
 }
@@ -452,14 +515,16 @@ async function renameGroup(gid, name) {
   await api('/api/rename', {id: Number(gid), name});
   refresh();
 }
-function randName() { return 'G-' + (1000 + Math.floor(Math.random() * 9000)); }
 
 async function showMenu(x, y) {
   menu.innerHTML = '';
   const gids = new Set();
   SEL.forEach(uid => {
-    const f = findPhoto(uid);
-    if (f && f.gid !== null) gids.add(String(f.gid));
+    const c = document.querySelector('.card[data-uid="' + uid + '"]');
+    if (c) {
+      const g = c.dataset.gid;
+      if (g !== 'null' && g != null) gids.add(g);
+    }
   });
   const add = (label, fn) => {
     const d = el('div', '', label);
