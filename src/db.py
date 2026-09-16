@@ -95,6 +95,10 @@ def init_db(conn: sqlite3.Connection | None = None) -> None:
     for col, ctype in new_cols.items():
         if col not in cols:            # 旧库平滑迁移
             conn.execute(f"ALTER TABLE photos ADD COLUMN {col} {ctype}")
+    pcols = [r["name"] for r in conn.execute("PRAGMA table_info(persons)")]
+    if "reviewed" not in pcols:
+        conn.execute("ALTER TABLE persons "
+                     "ADD COLUMN reviewed INTEGER NOT NULL DEFAULT 0")
     # 可迁移 id = 内容寻址 (blake2b 前24位), 换库/移动文件不失效
     # (同内容精确重复的行共用同一 uid, 属预期语义; 去重由 is_dup 机制负责)
     conn.execute("UPDATE photos SET image_uid = 'i' || substr(file_hash, 1, 24) "

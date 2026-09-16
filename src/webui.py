@@ -78,9 +78,11 @@ def load_meta(conn) -> dict:
                OR COALESCE(has_person, 0) = 1) THEN 1 ELSE 0 END) AS nonperson
         FROM ({inner})
     """).fetchone()
+    reviewed = conn.execute(
+        "SELECT COUNT(*) FROM persons WHERE reviewed = 1").fetchone()[0]
     stats = {"photos": row["total"], "grouped": row["grouped"] or 0,
              "noise": row["noise"] or 0, "solo": row["solo"] or 0,
-             "nonperson": row["nonperson"] or 0}
+             "nonperson": row["nonperson"] or 0, "reviewed": reviewed}
     return {"groups": persons, "stats": stats}
 
 
@@ -236,6 +238,22 @@ class Handler(BaseHTTPRequestHandler):
                 gid = int(body["gid"])
                 sim = float(body.get("sim", 0.75))
                 self._send(200, split_group(conn, gid, sim))
+            elif path == "/api/confirm":
+                conn.execute("UPDATE persons SET reviewed=?, "
+                             "updated_at=datetime('now') WHERE cluster_id=?",
+                             (1 if body.get("reviewed") else 0,
+                              int(body["id"])))
+                conn.commit()
+                self._send(200, {"ok": True})
+            elif path == "/api/del_group":
+                gid = int(body["id"])
+                conn.execute("UPDATE faces SET cluster_id=NULL "
+                             "WHERE cluster_id=?", (gid,))
+                conn.execute("UPDATE photos SET person_id=NULL "
+                             "WHERE person_id=?", (gid,))
+                conn.execute("DELETE FROM persons WHERE cluster_id=?", (gid,))
+                conn.commit()
+                self._send(200, {"ok": True})
             elif path == "/api/recommend":
                 self._send(200, recommend_groups(
                     conn, [str(u) for u in body.get("uids", [])]))
@@ -422,6 +440,19 @@ summary{cursor:pointer;margin-bottom:8px;color:#aab}
 .pvbar{margin-top:10px;color:#ccc;font-size:13px;word-break:break-all;max-width:90vw;text-align:center}
 .pvbtns{margin-top:10px}
 .flash{background:#233324 !important}
+.group{display:flex;gap:10px;align-items:stretch}
+.main{flex:1;min-width:0}
+.info{width:200px;min-width:200px;background:#1b1f26;border-radius:8px;padding:8px;font-size:12px;display:flex;flex-direction:column;gap:6px}
+.info .gname2{color:#ffd27d;font-weight:600;word-break:break-all}
+.info .files{max-height:120px;overflow:auto;color:#9aa;font-size:10px;line-height:1.5;border-top:1px solid #2a2f38;padding-top:4px}
+.info button{font-size:12px;padding:4px 8px;width:100%}
+.rstate{color:#7fd07f;font-size:11px}
+#floatwin{position:fixed;top:64px;right:16px;width:240px;background:#20242c;border:1px solid #4a5568;border-radius:8px;z-index:150;box-shadow:0 8px 24px rgba(0,0,0,.5)}
+#fwhead{padding:8px 10px;cursor:move;background:#2b3444;border-radius:8px 8px 0 0;font-size:13px;user-select:none}
+#fwlist{max-height:240px;overflow:auto}
+#fwlist div{padding:6px 10px;font-size:12px;border-bottom:1px solid #333;display:flex;justify-content:space-between;gap:6px;align-items:center}
+#fwlist button{padding:2px 6px;font-size:11px}
+#fwlist .rname{word-break:break-all}
 </style></head>
 <body>
 <div class="bar">
@@ -433,6 +464,10 @@ summary{cursor:pointer;margin-bottom:8px;color:#aab}
 </div>
 <div id="groups"></div>
 <div id="pools"></div>
+<div id="floatwin" class="hidden">
+  <div id="fwhead">✅ 已确认复核 (<span id="fwcnt">0</span>)<span id="fwmin" style="float:right;cursor:pointer">—</span></div>
+  <div id="fwlist"></div>
+</div>
 <div id="menu" class="hidden"></div>
 <div class="meta">操作: 单击选中 / Ctrl+单击加选 / 空白处拖框多选 / 右键菜单(随机改名·新建组·移动) / 拖拽卡片到组头换组 / 拖到"未分组"移出</div>
 <script>
@@ -561,6 +596,12 @@ async function loadMore(gid) {
     updateMore(gid);
     const cnt = sec && sec.querySelector('.cnt');
     if (cnt) cnt.textContent = '(' + st.total + ' 张)';
+    const files = sec && sec.querySelector('.files');
+    if (files && st.photos.length) {
+      files.innerHTML = st.photos.slice(0, 40)
+        .map(p => hsc(p.file)).join('<br>') +
+        (st.photos.length > 40 ? '<br>…' : '');
+    }
     updateBar();
   }
 }
@@ -575,11 +616,58 @@ function updateMore(gid) {
   moreBtn.textContent = (st.loading ? '加载中…' : '显示更多') +
     ' (剩余 ' + rest + ')';
 }
+function hsc(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;');
+}
+function groupSection(g) {
+  const sec = el('section', 'group');
+  sec.dataset.gid = String(g.id);
+  const info = el('div', 'info');
+  info.innerHTML = '<div class="gname2">' + hsc(g.name || '#' + g.id) + '</div>' +
+    '<div>组号 #' + g.id + '</div>' +
+    '<div>机器脸 ' + g.faces + ' 张</div>' +
+    '<div class="files"></div>' +
+    '<div class="rstate">' + (g.reviewed ? '已复核 ✅' : '未复核') + '</div>';
+  const b1 = el('button', '', '✅ 确认复核');
+  b1.addEventListener('click', async () => {
+    await api('/api/confirm', {id: g.id, reviewed: 1});
+    await refresh();
+  });
+  const b2 = el('button', '', '🗑 删除组');
+  b2.addEventListener('click', async () => {
+    if (!confirm('删除组 #' + g.id + ' (' + (g.name || '未命名') +
+        ')?\\n成员将全部归入噪声, 可重新拖入。')) return;
+    await api('/api/del_group', {id: g.id});
+    await refresh();
+  });
+  info.append(b1, b2);
+  sec.appendChild(info);
+  const main = el('div', 'main');
+  main.appendChild(el('div', 'ghead', '<span class="cnt"></span>'));
+  const grid = el('div', 'grid');
+  main.appendChild(grid);
+  const moreBtn = el('button', 'more', '');
+  moreBtn.style.display = 'none';
+  moreBtn.addEventListener('click', () => loadMore(String(g.id)));
+  main.appendChild(moreBtn);
+  sec.appendChild(main);
+  sec.addEventListener('dragover', e => {
+    e.preventDefault(); sec.classList.add('over');
+  });
+  sec.addEventListener('dragleave', () => sec.classList.remove('over'));
+  sec.addEventListener('drop', e => {
+    e.preventDefault(); sec.classList.remove('over');
+    move(e.dataTransfer.getData('text/plain'), String(g.id));
+  });
+  return sec;
+}
 function render() {
   board.innerHTML = '';
-  S.groups.forEach(g => board.appendChild(section(
-    String(g.id), (g.name || '#' + g.id) + ' <span class="meta">#' +
-    g.id + '</span>')));
+  const conf = [];
+  S.groups.forEach(g => {
+    if (g.reviewed) conf.push(g);
+    else board.appendChild(groupSection(g));
+  });
   poolsEl.innerHTML = '';
   poolsEl.appendChild(section('solo', '独立组', 'pool'));
   poolsEl.appendChild(section('noise', '未分组 / 噪声', 'pool'));
@@ -592,7 +680,48 @@ function render() {
     if (det.open) loadMore('nonperson');
   });
   poolsEl.appendChild(det);
+  renderFloatwin(conf);
   updateBar();
+}
+function renderFloatwin(conf) {
+  let fw = document.getElementById('floatwin');
+  if (!conf.length) { fw.classList.add('hidden'); return; }
+  fw.classList.remove('hidden');
+  document.getElementById('fwcnt').textContent = conf.length;
+  const list = document.getElementById('fwlist');
+  list.innerHTML = '';
+  conf.forEach(g => {
+    const d = el('div', '', '');
+    const sp = el('span', 'rname',
+      hsc(g.name || '#' + g.id) + ' (' + g.faces + '脸)');
+    const b = el('button', '', '↩');
+    b.title = '撤销复核(回到主列表)';
+    b.addEventListener('click', async () => {
+      await api('/api/confirm', {id: g.id, reviewed: 0});
+      refresh();
+    });
+    d.append(sp, b);
+    list.appendChild(d);
+  });
+}
+function makeDraggable(head, win) {
+  head.addEventListener('mousedown', e => {
+    if (e.target.id === 'fwmin') return;
+    const r = win.getBoundingClientRect();
+    const offX = e.clientX - r.left, offY = e.clientY - r.top;
+    win.style.right = 'auto';
+    const mv = ev => {
+      win.style.left = Math.max(0, ev.clientX - offX) + 'px';
+      win.style.top = Math.max(0, ev.clientY - offY) + 'px';
+    };
+    const up = () => {
+      document.removeEventListener('mousemove', mv);
+      document.removeEventListener('mouseup', up);
+    };
+    document.addEventListener('mousemove', mv);
+    document.addEventListener('mouseup', up);
+    e.preventDefault();
+  });
 }
 function updateBar() {
   document.getElementById('stat').textContent =
@@ -801,6 +930,11 @@ function drawBox(e) {
   box.style.height = Math.abs(e.pageY - boxY) + 'px';
 }
 
+makeDraggable(document.getElementById('fwhead'),
+              document.getElementById('floatwin'));
+document.getElementById('fwmin').addEventListener('click', () => {
+  document.getElementById('fwlist').classList.toggle('hidden');
+});
 refresh();
 
 </script></body></html>"""
