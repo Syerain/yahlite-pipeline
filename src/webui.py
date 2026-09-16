@@ -103,12 +103,13 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def _send(self, code, body, ctype="application/json"):
+    def _send(self, code, body, ctype="application/json", cache="no-store"):
         data = body if isinstance(body, bytes) else json.dumps(
             body, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", cache)
         self.end_headers()
         self.wfile.write(data)
 
@@ -133,7 +134,9 @@ class Handler(BaseHTTPRequestHandler):
         elif path.startswith("/thumbs/"):
             f = THUMB_DIR / Path(path).name
             if f.exists() and f.suffix.lower() in MIME:
-                self._send(200, f.read_bytes(), MIME[f.suffix.lower()])
+                # 内容寻址文件名, 永不变更 => 浏览器可永久缓存
+                self._send(200, f.read_bytes(), MIME[f.suffix.lower()],
+                           cache="max-age=31536000, immutable")
             else:
                 self._send(404, {"error": "not found"})
         else:
@@ -299,14 +302,22 @@ const poolsEl = document.getElementById('pools');
 const menu = document.getElementById('menu');
 
 async function api(path, body) {
-  const r = await fetch(path, {method: 'POST',
+  const r = await fetch(path, {method: 'POST', cache: 'no-store',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify(body || {})});
   return await r.json();
 }
 async function refresh() {
-  S = await (await fetch('/api/state')).json();
-  render();
+  try {
+    const r = await fetch('/api/state', {cache: 'no-store'});
+    if (!r.ok) throw new Error('http ' + r.status);
+    S = await r.json();
+    render();
+  } catch (e) {
+    const st = document.getElementById('stat');
+    if (st) st.textContent = '⚠ 服务未响应, 2 秒后自动重试… (确认 python src/webui.py 在运行)';
+    setTimeout(refresh, 2000);
+  }
 }
 function el(tag, cls, html) {
   const d = document.createElement(tag);
