@@ -61,10 +61,11 @@ def load_meta(conn) -> dict:
     inner = """
         SELECT p.id, p.image_uid, p.thumb_path, p.person_id, p.has_person,
                (SELECT COUNT(*) FROM faces f WHERE f.photo_id = p.id) AS n_faces,
-               (SELECT f.cluster_id FROM faces f
-                 WHERE f.photo_id = p.id AND f.cluster_id IS NOT NULL
-                 GROUP BY f.cluster_id
-                 ORDER BY COUNT(*) DESC, MAX(f.det_score) DESC LIMIT 1) AS gid
+               COALESCE(p.person_id,
+                 (SELECT f.cluster_id FROM faces f
+                   WHERE f.photo_id = p.id AND f.cluster_id IS NOT NULL
+                   GROUP BY f.cluster_id
+                   ORDER BY COUNT(*) DESC, MAX(f.det_score) DESC LIMIT 1)) AS gid
         FROM photos p
     """
     row = conn.execute(f"""
@@ -90,10 +91,11 @@ def photos_page(conn, pool: str, page: int) -> dict:
         SELECT p.id, p.image_uid, p.filename, p.thumb_path,
                p.person_id, p.has_person, p.person_score, p.width, p.height,
                (SELECT COUNT(*) FROM faces f WHERE f.photo_id = p.id) AS n_faces,
-               (SELECT f.cluster_id FROM faces f
-                 WHERE f.photo_id = p.id AND f.cluster_id IS NOT NULL
-                 GROUP BY f.cluster_id
-                 ORDER BY COUNT(*) DESC, MAX(f.det_score) DESC LIMIT 1) AS gid
+               COALESCE(p.person_id,
+                 (SELECT f.cluster_id FROM faces f
+                   WHERE f.photo_id = p.id AND f.cluster_id IS NOT NULL
+                   GROUP BY f.cluster_id
+                   ORDER BY COUNT(*) DESC, MAX(f.det_score) DESC LIMIT 1)) AS gid
         FROM photos p
     """
     if pool == "solo":
