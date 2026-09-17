@@ -8,14 +8,14 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import random
 import sys
+from collections import defaultdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
-
-import csv
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
@@ -146,6 +146,196 @@ def photos_page(conn, pool: str, page: int) -> dict:
     return {"photos": photos, "total": total, "page": page}
 
 
+def _noise_faces(conn):
+    """合格(质量门槛)且未归属任何人物的人脸。"""
+    return conn.execute(
+        """SELECT f.id, f.photo_id, f.embedding, f.det_score, f.face_size
+           FROM faces f
+           WHERE f.cluster_id IS NULL AND f.det_score >= ?
+             AND f.face_size >= ?
+           ORDER BY f.id""",
+        (cfg.DET_SCORE_MIN, cfg.FACE_MIN_PX)).fetchall()
+
+
+def _verified_groups_full(conn):
+    """已核查组(reviewed=1): 元数据 + 场景特征向量 + 人脸质心。"""
+    rev = {r["cluster_id"]: (r["name"] or "#" + str(r["cluster_id"]))
+           for r in conn.execute(
+               "SELECT cluster_id, name FROM persons WHERE reviewed=1")}
+    groups = []
+    if not rev:
+        return groups
+    prows = conn.execute("""
+        SELECT p.id, p.image_uid, p.thumb_path, p.scene_emb,
+          COALESCE(p.person_id,
+            (SELECT f.cluster_id FROM faces f WHERE f.photo_id = p.id
+              AND f.cluster_id IS NOT NULL GROUP BY f.cluster_id
+              ORDER BY COUNT(*) DESC, MAX(f.det_score) DESC LIMIT 1)) AS gid
+        FROM photos p WHERE p.scene_emb IS NOT NULL
+    """).fetchall()
+    gsum, gcnt, gprev = {}, {}, {}
+    for r in prows:
+        gid = r["gid"]
+        if gid is None or gid not in rev or r["scene_emb"] is None:
+            continue
+        e = np.frombuffer(r["scene_emb"], np.float16).astype(np.float32)
+        acc = gsum.setdefault(gid, np.zeros_like(e))
+        acc += e
+        gcnt[gid] = gcnt.get(gid, 0) + 1
+        if gid not in gprev and r["thumb_path"]:
+            gprev[gid] = Path(r["thumb_path"]).name
+    frows = conn.execute("""
+        SELECT f.cluster_id, f.embedding FROM faces f
+        JOIN persons pn ON pn.cluster_id = f.cluster_id
+        WHERE pn.reviewed = 1 AND f.det_score >= ? AND f.face_size >= ?
+    """, (cfg.DET_SCORE_MIN, cfg.FACE_MIN_PX)).fetchall()
+    fc: dict = defaultdict(list)
+    for f in frows:
+        fc[f["cluster_id"]].append(np.frombuffer(f["embedding"], np.float32))
+    fcent = {}
+    for c, v in fc.items():
+        m = np.vstack(v).mean(axis=0)
+        n = np.linalg.norm(m)
+        fcent[c] = m / n if n > 0 else m
+    for gid, s in gsum.items():
+        feat = s / gcnt[gid]
+        n = np.linalg.norm(feat)
+        if n > 0:
+            feat = feat / n
+        groups.append({"id": gid, "name": rev[gid], "members": gcnt[gid],
+                       "preview": gprev.get(gid, ""), "feature": feat,
+                       "fcent": fcent.get(gid)})
+    return groups
+
+
+def triage_suggest(conn, uids) -> dict:
+    """分拣建议: 噪声照片 -> 已核查组 (人脸>=0.65 优先, 场景>=0.78 兜底)。"""
+    uidset = set(uids)
+    vgs = _verified_groups_full(conn)
+    if not vgs:
+        return {"suggestions": []}
+    nf = _noise_faces(conn)
+    fbyphoto: dict = defaultdict(list)
+    for f in nf:
+        fbyphoto[f["photo_id"]].append(
+            np.frombuffer(f["embedding"], np.float32))
+    prows = conn.execute("""
+        SELECT p.id, p.image_uid, p.filename, p.scene_emb FROM photos p
+        WHERE p.person_id IS NULL AND p.scene_emb IS NOT NULL
+    """).fetchall()
+    out = []
+    for r in prows:
+        if r["image_uid"] not in uidset:
+            continue
+        e = np.frombuffer(r["scene_emb"], np.float16).astype(np.float32)
+        best = None
+        for g in vgs:
+            s_scene = float(g["feature"] @ e)
+            s_face = -1.0
+            for fe in fbyphoto.get(r["id"], []):
+                fcen = g.get("fcent")
+                if fcen is not None:
+                    s_face = max(s_face, float(fcen @ fe))
+            if s_face >= 0.65:
+                cand = (s_face, g, "face")
+            elif s_scene >= 0.78:
+                cand = (s_scene, g, "scene")
+            else:
+                continue
+            if best is None or cand[0] > best["score"]:
+                best = {"uid": r["image_uid"], "file": r["filename"],
+                        "gid": g["id"], "gname": g["name"],
+                        "score": round(cand[0], 3), "via": cand[2]}
+        if best:
+            out.append(best)
+    out.sort(key=lambda x: -x["score"])
+    return {"suggestions": out}
+
+
+def subdivide(conn, sim: float) -> dict:
+    """细分提案: 对噪声合格脸做 DBSCAN 内部聚类, 产出候选子组。"""
+    faces = _noise_faces(conn)
+    if len(faces) < 3:
+        return {"proposals": [], "noise_faces": len(faces)}
+    E = np.vstack([np.frombuffer(f["embedding"], np.float32) for f in faces])
+    labels = DBSCAN(eps=(2.0 - 2.0 * sim) ** 0.5, min_samples=2,
+                    metric="euclidean", n_jobs=-1).fit_predict(E)
+    tmap = {r["id"]: (Path(r["thumb_path"]).name if r["thumb_path"] else "")
+            for r in conn.execute(
+                "SELECT id, thumb_path FROM photos WHERE thumb_path IS NOT NULL")}
+    uidmap = {r["id"]: (r["image_uid"] or "")
+              for r in conn.execute("SELECT id, image_uid FROM photos")}
+    props = []
+    for sub in sorted({int(x) for x in labels} - {-1}):
+        idx = [i for i, l in enumerate(labels) if int(l) == sub]
+        if len(idx) < 2:
+            continue
+        face_ids = [faces[i]["id"] for i in idx]
+        pids = sorted({faces[i]["photo_id"] for i in idx})
+        uids = [uidmap.get(p, "") for p in pids]
+        uids = [u for u in uids if u]
+        thumbs = [tmap.get(p, "") for p in pids][:6]
+        props.append({"face_ids": face_ids, "uids": uids,
+                      "n_faces": len(idx), "n_photos": len(pids),
+                      "thumbs": thumbs})
+    props.sort(key=lambda p: -p["n_faces"])
+    return {"proposals": props, "noise_faces": len(faces)}
+
+
+def accept_subgroups(conn, groups) -> dict:
+    """接受细分提案: 每组人脸建新人物(随机码), 全员同簇的照片同步归属。"""
+    created = []
+    nxt = max(conn.execute("SELECT COALESCE(MAX(cluster_id),0) FROM faces")
+              .fetchone()[0],
+              conn.execute("SELECT COALESCE(MAX(cluster_id),0) FROM persons")
+              .fetchone()[0])
+    for g in groups:
+        fids = [int(x) for x in g.get("face_ids", [])]
+        if not fids:
+            continue
+        nxt += 1
+        cid = nxt
+        name = rand_group_name(conn)
+        ph = ",".join("?" * len(fids))
+        rows = conn.execute(
+            f"""SELECT id, embedding, det_score, face_size, photo_id
+                FROM faces WHERE id IN ({ph})""", fids).fetchall()
+        if not rows:
+            continue
+        E = np.vstack([np.frombuffer(r["embedding"], np.float32)
+                       for r in rows])
+        cent = E.mean(axis=0)
+        cent = cent / (np.linalg.norm(cent) + 1e-9)
+        rep = max(rows, key=lambda m: (m["det_score"], m["face_size"]))
+        conn.execute(
+            """INSERT INTO persons(cluster_id, name, rep_face_id, face_count,
+                 centroid, updated_at)
+               VALUES(?,?,?,?,?,datetime('now'))""",
+            (cid, name, rep["id"], len(rows),
+             cent.astype(np.float32).tobytes()))
+        pids = set()
+        for r in rows:
+            conn.execute("UPDATE faces SET cluster_id=? WHERE id=?",
+                         (cid, r["id"]))
+            pids.add(r["photo_id"])
+        for pid in pids:
+            tot = conn.execute(
+                "SELECT COUNT(*) FROM faces WHERE photo_id=?",
+                (pid,)).fetchone()[0]
+            inc = conn.execute(
+                "SELECT COUNT(*) FROM faces WHERE photo_id=? AND cluster_id=?",
+                (pid, cid)).fetchone()[0]
+            if inc == tot:
+                conn.execute(
+                    "UPDATE photos SET person_id=? WHERE id=?", (cid, pid))
+        created.append({"id": cid, "name": name, "faces": len(rows)})
+    conn.commit()
+    return {"ok": True, "created": created}
+
+
+# __W3__
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "ReviewUI/1.0"
     protocol_version = "HTTP/1.1"   # keep-alive; 大 JSON 对浏览器 fetch 更友好
@@ -196,6 +386,20 @@ class Handler(BaseHTTPRequestHandler):
             conn = db.connect()
             try:
                 self._send(200, {"name": rand_group_name(conn)})
+            finally:
+                conn.close()
+        elif path == "/sort":
+            self._send(200, SORT_PAGE.encode("utf-8"), "text/html; charset=utf-8")
+        elif path == "/api/sort_state":
+            conn = db.connect()
+            try:
+                noise = photos_page(conn, "noise", 0)
+                vgs = [{"id": g["id"], "name": g["name"],
+                        "members": g["members"], "preview": g["preview"]}
+                       for g in _verified_groups_full(conn)]
+                self._send(200, {"noise": noise["photos"],
+                                 "noise_total": noise["total"],
+                                 "groups": vgs})
             finally:
                 conn.close()
         elif path.startswith("/image/"):
@@ -271,6 +475,13 @@ class Handler(BaseHTTPRequestHandler):
                 conn.execute("DELETE FROM persons WHERE cluster_id=?", (gid,))
                 conn.commit()
                 self._send(200, {"ok": True})
+            elif path == "/api/triage_suggest":
+                self._send(200, triage_suggest(
+                    conn, [str(u) for u in body.get("uids", [])]))
+            elif path == "/api/subdivide":
+                self._send(200, subdivide(conn, float(body.get("sim", 0.65))))
+            elif path == "/api/accept_subgroups":
+                self._send(200, accept_subgroups(conn, body.get("groups", [])))
             elif path == "/api/recommend":
                 self._send(200, recommend_groups(
                     conn, [str(u) for u in body.get("uids", [])]))
@@ -498,6 +709,16 @@ const PAGE_SIZE = 80;
 const board = document.getElementById('groups');
 const poolsEl = document.getElementById('pools');
 const menu = document.getElementById('menu');
+const io = ('IntersectionObserver' in window)
+  ? new IntersectionObserver(entries => {
+      entries.forEach(en => {
+        if (en.isIntersecting) {
+          loadMore(en.target.dataset.gid);
+          io.unobserve(en.target);
+        }
+      });
+    }, {rootMargin: '400px'})
+  : null;
 
 async function api(path, body) {
   const r = await fetch(path, {method: 'POST', cache: 'no-store',
@@ -515,9 +736,6 @@ async function refresh() {
     for (const k in SECT) delete SECT[k];
     SEL.clear();
     render();
-    S.groups.forEach(g => loadMore(String(g.id)));
-    loadMore('solo');
-    loadMore('noise');
   } catch (e) {
     const st = document.getElementById('stat');
     if (st) st.textContent = '⚠ 服务未响应, 2 秒后自动重试… (确认 python src/webui.py 在运行)';
@@ -588,6 +806,7 @@ function section(gid, title, cls) {
     e.preventDefault(); sec.classList.remove('over');
     move(e.dataTransfer.getData('text/plain'), gid);
   });
+  if (io) io.observe(sec);
   return sec;
 }
 async function loadMore(gid) {
@@ -692,7 +911,16 @@ function render() {
   });
   poolsEl.innerHTML = '';
   poolsEl.appendChild(section('solo', '独立组', 'pool'));
-  poolsEl.appendChild(section('noise', '未分组 / 噪声', 'pool'));
+  const nsec = section('noise', '未分组 / 噪声', 'pool');
+  const ninfo = el('div', 'info');
+  ninfo.innerHTML = '<div class="gname2">未分组池</div>' +
+    '<div>待人工复核的照片在右侧</div>' +
+    '<div class="meta">机器可辅助归类, 见工作台</div>';
+  const nb = el('button', '', '🤖 机器细分 ⇗');
+  nb.addEventListener('click', () => window.open('/sort', '_blank'));
+  ninfo.appendChild(nb);
+  nsec.prepend(ninfo);
+  poolsEl.appendChild(nsec);
   const det = el('details', 'pool');
   det.appendChild(el('summary', '',
     '非人像 — 已登记数据库, 不参与人物复核'));
@@ -772,8 +1000,32 @@ async function move(uidsCsv, gid) {
   const target = gid === 'solo' ? 'solo'
     : gid === 'noise' ? 'noise' : parseInt(gid, 10);
   await api('/api/move', {uids, target});
+  const uidset = new Set(uids);
+  document.querySelectorAll('.card').forEach(c => {
+    if (uidset.has(c.dataset.uid)) c.remove();
+  });
+  for (const k in SECT) {
+    const st = SECT[k];
+    st.photos = st.photos.filter(p => !uidset.has(p.uid));
+  }
   SEL.clear();
-  await refresh();
+  delete SECT[String(target)];
+  const sec = sectEl(String(target));
+  if (sec) {
+    const g = sec.querySelector('.grid');
+    if (g) g.innerHTML = '';
+    loadMore(String(target));
+  }
+  try {
+    S = await (await fetch('/api/state', {cache: 'no-store'})).json();
+    updateBar();
+  } catch (e) {}
+}
+async function refreshMeta() {
+  try {
+    S = await (await fetch('/api/state', {cache: 'no-store'})).json();
+    updateBar();
+  } catch (e) {}
 }
 async function newGroup(moveAfter) {
   const r = await api('/api/new_group', {});
@@ -1040,6 +1292,214 @@ def import_assignments(conn, path: Path) -> int:
 def checkpoint(conn) -> None:
     conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     conn.commit()
+
+
+SORT_PAGE = r"""<!doctype html>
+<html><head><meta charset="utf-8"><title>机器细分工作台</title>
+<style>
+body{font-family:'Segoe UI',sans-serif;background:#15171c;color:#e8e8e8;margin:0;padding:14px}
+h1{font-size:18px;margin:0 0 10px}
+.tabs{display:flex;gap:8px;margin-bottom:14px}
+.tabs button{background:#2b3444;color:#dde;border:1px solid #3d4a5f;border-radius:6px;padding:8px 16px;cursor:pointer;font-size:14px}
+.tabs button.on{background:#3a5a8c;border-color:#4da3ff}
+.meta{color:#8a93a3;font-size:12px}
+button{background:#2b3444;color:#dde;border:1px solid #3d4a5f;border-radius:6px;padding:6px 12px;cursor:pointer}
+button:hover{background:#37455c}
+button.green{background:#245a36;border-color:#2f7a47}
+button.red{background:#5a2424;border-color:#7a2f2f}
+.mode{display:none}.mode.on{display:block}
+.wrap{display:flex;gap:16px;align-items:flex-start}
+.col{flex:1;min-width:0}
+.col h3{font-size:14px;margin:0 0 8px;color:#aab}
+.grid{display:flex;flex-wrap:wrap;gap:10px}
+.card{width:120px;background:#1f232b;border-radius:8px;padding:5px;user-select:none}
+.card img{width:110px;height:110px;object-fit:cover;border-radius:5px;display:block}
+.card.cur{outline:3px solid #ffb020}
+.card .cap{font-size:9px;color:#9aa;margin-top:3px;word-break:break-all;line-height:1.4}
+.card .sug{color:#7fd07f;font-size:10px;font-weight:600}
+.vg{display:flex;gap:8px;align-items:center;background:#1f232b;border-radius:8px;padding:6px;margin-bottom:8px}
+.vg img{width:56px;height:56px;object-fit:cover;border-radius:5px}
+.vg .vn{flex:1;font-size:12px;word-break:break-all}
+.vg .vm{color:#888;font-size:11px}
+.vg button{font-size:11px;padding:3px 8px}
+.prop{background:#1f232b;border:1px solid #333;border-radius:8px;padding:8px;margin-bottom:10px}
+.prop .thumbs{display:flex;gap:6px;margin:6px 0}
+.prop .thumbs img{width:90px;height:90px;object-fit:cover;border-radius:5px}
+.prop .pbtns{display:flex;gap:8px;margin-top:6px}
+</style></head>
+<body>
+<h1>机器细分工作台 <span class="meta">AIRSILK 噪声池</span></h1>
+<div class="tabs">
+  <button id="tabT" class="on" onclick="setMode('T')">📦 分拣模式</button>
+  <button id="tabD" onclick="setMode('D')">🔬 细分模式</button>
+  <span class="sp" style="flex:1"></span>
+  <span id="cnt" class="meta"></span>
+  <button onclick="window.close()">✖ 关闭</button>
+</div>
+<div id="mT" class="mode on">
+  <div class="meta">左侧：未分组照片（单击选中，可多选）。右侧：已核查组（悬停看预览）。选中后点"🤖 建议"获取机器分拣意见。</div>
+  <div class="wrap">
+    <div class="col"><h3>未分组照片</h3><div id="ngrid" class="grid"></div></div>
+    <div class="col" style="max-width:340px"><h3>已核查组</h3><div id="vlist"></div></div>
+  </div>
+  <div class="bar" style="margin-top:10px">
+    <button class="green" onclick="applySug()">🤖 按建议分拣选中项</button>
+    <button onclick="loadSort()">🔄 重新载入</button>
+  </div>
+</div>
+<div id="mD" class="mode">
+  <div class="meta">对未分组人脸做内部聚类，产出候选子组。接受后建为新人物组（可再在主工作台并入已核查组）。</div>
+  <div class="bar">
+    <button class="green" onclick="runSub()">🔬 运行机器细分</button>
+    <label class="meta">阈值 <input id="ssim" type="number" step="0.05" min="0.5" max="0.85" value="0.65" style="width:60px"></label>
+  </div>
+  <div id="props"></div>
+</div>
+<script>
+let ST = null;
+const CUR = new Set();
+const $id = id => document.getElementById(id);
+function setMode(m) {
+  ['T', 'D'].forEach(k => {
+    $id('tab' + k).classList.toggle('on', k === m);
+    $id('m' + k).classList.toggle('on', k === m);
+  });
+}
+async function pj(path, body) {
+  const r = await fetch(path, {method: 'POST', cache: 'no-store',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(body || {})});
+  return await r.json();
+}
+async function loadSort() {
+  ST = await (await fetch('/api/sort_state', {cache: 'no-store'})).json();
+  $id('cnt').textContent = '噪声 ' + ST.noise_total + ' 张 | 已核查组 ' +
+    ST.groups.length;
+  const g = $id('ngrid');
+  g.innerHTML = '';
+  if (!ST.noise.length) {
+    g.innerHTML = '<div class="meta">噪声池为空 🎉</div>';
+  }
+  ST.noise.forEach(p => {
+    const d = document.createElement('div');
+    d.className = 'card' + (CUR.has(p.uid) ? ' cur' : '');
+    d.dataset.uid = p.uid;
+    const sc = (p.score != null && p.score > 0)
+      ? ' 分' + Number(p.score).toFixed(2) : '';
+    d.innerHTML = '<img loading="lazy" src="thumbs/' + p.thumb + '">' +
+      '<div class="cap">#' + p.uid.slice(1, 9) + ' [' + p.faces + '脸]' + sc +
+      '<br>' + p.file.replace(/</g, '&lt;') + '<div class="sug"></div></div>';
+    d.addEventListener('click', e => {
+      if (e.ctrlKey || e.metaKey) {
+        CUR.has(p.uid) ? CUR.delete(p.uid) : CUR.add(p.uid);
+      } else { CUR.clear(); CUR.add(p.uid); }
+      [...g.children].forEach(c =>
+        c.classList.toggle('cur', CUR.has(c.dataset.uid)));
+    });
+    g.appendChild(d);
+  });
+  const v = $id('vlist');
+  v.innerHTML = '';
+  if (!ST.groups.length)
+    v.innerHTML = '<div class="meta">暂无已核查组(先在主工作台确认复核)</div>';
+  ST.groups.forEach(gr => {
+    const d = document.createElement('div');
+    d.className = 'vg';
+    d.innerHTML = '<img src="thumbs/' + gr.preview + '">' +
+      '<div class="vn">' + gr.name.replace(/</g, '&lt;') +
+      '<div class="vm">' + gr.members + ' 张照片</div></div>';
+    const b = document.createElement('button');
+    b.textContent = '移入';
+    b.addEventListener('click', () => moveSel(gr.id));
+    d.appendChild(b);
+    d.addEventListener('mouseenter', () => hoverPrev(d, gr.preview));
+    d.addEventListener('mouseleave', hidePrev);
+    v.appendChild(d);
+  });
+}
+function selUIDs() { return [...CUR]; }
+async function moveSel(gid) {
+  const uids = selUIDs();
+  if (!uids.length) { alert('先在左侧选中照片'); return; }
+  await pj('/api/move', {uids, target: parseInt(gid, 10)});
+  CUR.clear();
+  await loadSort();
+}
+function hoverPrev(el, thumb) {
+  if (!thumb) return;
+  let pv = document.getElementById('sortpv');
+  if (!pv) {
+    pv = document.createElement('div');
+    pv.id = 'sortpv';
+    pv.style.cssText = 'position:fixed;z-index:200;background:#000;' +
+      'border:1px solid #555;border-radius:6px;padding:4px;pointer-events:none';
+    document.body.appendChild(pv);
+  }
+  pv.innerHTML = '<img src="thumbs/' + thumb +
+    '" style="width:220px;display:block;border-radius:4px">';
+  pv.classList.remove('hidden');
+  const r = el.getBoundingClientRect();
+  pv.style.left = (r.right + 8) + 'px';
+  pv.style.top = Math.max(8, r.top - 40) + 'px';
+}
+function hidePrev() {
+  const pv = document.getElementById('sortpv');
+  if (pv) pv.classList.add('hidden');
+}
+async function applySug() {
+  const uids = selUIDs();
+  if (!uids.length) { alert('先在左侧选中照片'); return; }
+  const r = await pj('/api/triage_suggest', {uids});
+  const sug = r.suggestions || [];
+  if (!sug.length) { alert('选中照片没有达到建议阈值的匹配\n(人脸<0.65 且 场景<0.78)'); return; }
+  const lines = sug.map(s => '#' + s.uid.slice(1, 7) + ' → ' + s.gname +
+    ' (' + s.via + ' ' + s.score + ')').join('\n');
+  if (!confirm('机器建议如下, 确认执行?\n\n' + lines)) return;
+  const bygid = {};
+  sug.forEach(s => (bygid[s.gid] = bygid[s.gid] || []).push(s.uid));
+  for (const gid in bygid)
+    await pj('/api/move', {uids: bygid[gid], target: parseInt(gid, 10)});
+  CUR.clear();
+  await loadSort();
+}
+async function runSub() {
+  const sim = parseFloat($id('ssim').value) || 0.65;
+  $id('props').innerHTML = '<div class="meta">聚类计算中…</div>';
+  const r = await pj('/api/subdivide', {sim});
+  const props = r.proposals || [];
+  const box = $id('props');
+  box.innerHTML = '';
+  if (!props.length) {
+    box.innerHTML = '<div class="meta">无候选子组 (提高阈值可得多)</div>';
+    return;
+  }
+  props.forEach((p, i) => {
+    const d = document.createElement('div');
+    d.className = 'prop';
+    d.innerHTML = '<b>候选子组 #' + (i + 1) + '</b> — ' + p.n_faces +
+      ' 脸 / ' + p.n_photos + ' 照片' +
+      '<div class="thumbs">' + p.thumbs.map(t =>
+        '<img src="thumbs/' + t + '">').join('') + '</div>';
+    const bd = document.createElement('div');
+    bd.className = 'pbtns';
+    const b1 = document.createElement('button');
+    b1.className = 'green'; b1.textContent = '✔ 接受为新组';
+    b1.addEventListener('click', async () => {
+      await pj('/api/accept_subgroups', {groups: [{face_ids: p.face_ids}]});
+      d.remove();
+      loadSort();
+    });
+    const b2 = document.createElement('button');
+    b2.className = 'red'; b2.textContent = '✖ 忽略';
+    b2.addEventListener('click', () => d.remove());
+    bd.append(b1, b2);
+    d.appendChild(bd);
+    box.appendChild(d);
+  });
+}
+setMode('T');
+loadSort();
+</script></body></html>"""
 
 
 def main() -> int:
