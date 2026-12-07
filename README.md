@@ -175,9 +175,9 @@ python -m unittest discover -s tests -v
 
 `persons`：一个人物组一行，主键 `cluster_id`，另有 `name`、`rep_face_id`、`face_count`、`centroid`（float32 字节）、`updated_at`，以及迁移补上的 `reviewed`（人工是否已核查）。
 
-`processed_stage` 是阶段游标：0 表示该行只有错误占位信息（解码失败等），1 表示阶段一完成，2 表示阶段二人脸提取完成。阶段二按 `processed_stage=1` 取待处理照片，阶段三不读该列，而是直接按检测分与人脸尺寸筛选。
+`processed_stage` 是阶段游标：0 表示该行只有错误占位信息（解码失败等），1 表示阶段一完成，2 表示阶段二人脸提取完成。阶段二按 `processed_stage=1` 取待处理照片，阶段三不读该列，而是直接按检测分与人脸尺寸筛选。解码失败时走 UPSERT：新路径插入一行 `processed_stage=0` 并带 `error` 文本，已有路径只刷新 `error` 与 `updated_at`，不改动 `processed_stage`、人脸与人工归属。此处不能用 `INSERT OR REPLACE`，因为 `path` 有 UNIQUE 约束，替换会先删行，`faces` 随外键级联删除，`person_id` 与 `quality_score` 也会一并归零。
 
-`image_uid` 是内容寻址标识，规则为字符 `i` 拼接 `file_hash` 的前 24 个十六进制字符，由 `db.init_db()` 对 `file_hash` 非空且 `image_uid` 为空的行回填。因为取自内容哈希，换数据库或移动文件目录都不会失效，这是工作台以 uid 作为移动、导出、导入主键的原因。同一个文件内容存在精确重复时，多行会共用同一 uid，这属于预期语义，去重由 `is_dup` 机制负责，不靠 uid 唯一性。
+`image_uid` 是内容寻址标识，规则为字符 `i` 拼接 `file_hash` 的前 24 个十六进制字符。`preprocess.py` 在插入新行时即写入该列，同一算式也用于内容变化时的原地更新；`db.init_db()` 负责对历史上 `file_hash` 非空而 `image_uid` 为空的行回填。之所以在插入时立即写入，是因为工作台的 `/image/<uid>` 与 `/api/move` 都以 uid 为主键，若留待下次迁移才补齐，两次运行之间新增的照片将无法预览也无法移动。因为取自内容哈希，换数据库或移动文件目录都不会失效，这是工作台以 uid 作为移动、导出、导入主键的原因。同一个文件内容存在精确重复时，多行会共用同一 uid，这属于预期语义，去重由 `is_dup` 机制负责，不靠 uid 唯一性。
 
 组归属同时存在于两处，二者并不自动同步：
 

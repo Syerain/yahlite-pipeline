@@ -107,34 +107,48 @@ def process_one(conn, path: Path) -> str:
 
     if row is None:
         # 路径未登记过 -> 插入新行。
+        # image_uid 在此一并写入，算式与 db.init_db 的回填语句完全一致。否则新行
+        # 的 uid 为 NULL，要等下一次 init_db 才补齐，而工作台的 /image/<uid> 与
+        # /api/move 都以 uid 为主键，两步之间这批照片无法预览也无法移动。
         conn.execute(
             """INSERT INTO photos(path, filename, ext, file_hash, file_size, mtime,
                  width, height, phash, shot_time, gps_lat, gps_lon, camera,
-                 orientation, quality_score, thumb_path, processed_stage)
+                 orientation, quality_score, thumb_path, image_uid, processed_stage)
                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,
-                 1)""",
+                 'i' || substr(?, 1, 24), 1)""",
             (str(path), path.name, path.suffix.lower(), fhash,
              st.st_size, st.st_mtime, w, h, phash,
              exif["shot_time"], exif["gps_lat"], exif["gps_lon"], exif["camera"],
-             exif["orientation"], qscore, str(thumb_path)))
+             exif["orientation"], qscore, str(thumb_path), fhash))
         return "ok"
 
     # 路径已登记但内容变了 -> 原地更新，绝不删行。
     # 保留 id 与人工归属 person_id/person_score；随内容失效的字段整体刷新。
     # image_uid 的算式与 db.init_db 完全一致（同一个 SQL 表达式，同一份
     # file_hash），只是把常量换成绑定参数，因此两者对同一内容必然同值。
-    conn.execute("DELETE FROM faces WHERE photo_id=?", (row["id"],))
-    conn.execute(
-        """UPDATE photos SET filename=?, ext=?, file_hash=?, file_size=?, mtime=?,
-             width=?, height=?, phash=?, shot_time=?, gps_lat=?, gps_lon=?,
-             camera=?, orientation=?, quality_score=?, thumb_path=?,
-             image_uid='i' || substr(?, 1, 24), scene_emb=NULL,
-             processed_stage=1, error=NULL, updated_at=datetime('now')
-           WHERE id=?""",
-        (path.name, path.suffix.lower(), fhash, st.st_size, st.st_mtime,
-         w, h, phash, exif["shot_time"], exif["gps_lat"], exif["gps_lon"],
-         exif["camera"], exif["orientation"], qscore, str(thumb_path),
-         fhash, row["id"]))
+    #
+    # 删除旧 faces 与刷新照片行必须同生共死：若删完 faces 而更新失败，该照片会
+    # 丢失全部人脸与 cluster_id。这里用 SAVEPOINT 而不是 with conn，因为 with conn
+    # 会提前提交外层按 BATCH_COMMIT 累积的批量事务。
+    conn.execute("SAVEPOINT content_change")
+    try:
+        conn.execute("DELETE FROM faces WHERE photo_id=?", (row["id"],))
+        conn.execute(
+            """UPDATE photos SET filename=?, ext=?, file_hash=?, file_size=?, mtime=?,
+                 width=?, height=?, phash=?, shot_time=?, gps_lat=?, gps_lon=?,
+                 camera=?, orientation=?, quality_score=?, thumb_path=?,
+                 image_uid='i' || substr(?, 1, 24), scene_emb=NULL,
+                 processed_stage=1, error=NULL, updated_at=datetime('now')
+               WHERE id=?""",
+            (path.name, path.suffix.lower(), fhash, st.st_size, st.st_mtime,
+             w, h, phash, exif["shot_time"], exif["gps_lat"], exif["gps_lon"],
+             exif["camera"], exif["orientation"], qscore, str(thumb_path),
+             fhash, row["id"]))
+    except Exception:
+        conn.execute("ROLLBACK TO content_change")
+        conn.execute("RELEASE content_change")
+        raise
+    conn.execute("RELEASE content_change")
     return "ok"
 
 
@@ -222,9 +236,17 @@ def main() -> int:
         except Exception as e:
             n_err += 1
             print(f"  ERROR {p.name}: {e}")
+            # 这里不能用 INSERT OR REPLACE: path 列有 UNIQUE 约束, OR REPLACE 在冲突时
+            # 会先删除整行再插入, 该照片的 faces 会随外键级联删除, person_id 与
+            # quality_score 等列一并归零。改用 UPSERT, 只在行已存在时刷新 error 与
+            # updated_at, 保留 id、人脸与人工归属, 也不改动 processed_stage。
             conn.execute(
-                "INSERT OR REPLACE INTO photos(path, filename, ext, processed_stage, error)"
-                " VALUES(?,?,?,?,?)", (str(p), p.name, p.suffix.lower(), 0, str(e)[:500]))
+                """INSERT INTO photos(path, filename, ext, processed_stage, error)
+                   VALUES(?,?,?,0,?)
+                   ON CONFLICT(path) DO UPDATE SET
+                     error=excluded.error,
+                     updated_at=datetime('now')""",
+                (str(p), p.name, p.suffix.lower(), str(e)[:500]))
         if i % cfg.BATCH_COMMIT == 0:
             conn.commit()
             print(f"  ...{i}/{len(files)}")
