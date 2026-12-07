@@ -62,26 +62,30 @@ def main(force: bool) -> int:
         try:
             img = decode_bgr(r["path"])
             faces = app.get(img)
-            conn.execute("DELETE FROM faces WHERE photo_id=?", (r["id"],))
-            for f in faces:
-                x1, y1, x2, y2 = f.bbox.tolist()
-                emb = np.asarray(f.normed_embedding, dtype=np.float32)
+            # 单张照片一个事务：删除旧 faces、逐张插入、推进阶段三者同生共死。
+            # 中途抛异常时 with conn 会回滚，该照片原有 faces 行与 cluster_id
+            # 完好无损，processed_stage 也不会前移，下次可安全重试。
+            with conn:
+                conn.execute("DELETE FROM faces WHERE photo_id=?", (r["id"],))
+                for f in faces:
+                    x1, y1, x2, y2 = f.bbox.tolist()
+                    emb = np.asarray(f.normed_embedding, dtype=np.float32)
+                    conn.execute(
+                        """INSERT INTO faces(photo_id, bbox, kps, det_score,
+                             face_size, embedding, age, gender)
+                           VALUES(?,?,?,?,?,?,?,?)""",
+                        (r["id"],
+                         json.dumps([round(v, 1) for v in (x1, y1, x2, y2)]),
+                         json.dumps(np.asarray(f.kps, dtype=float).round(1).tolist()),
+                         float(f.det_score),
+                         round(((x2 - x1) * (y2 - y1)) ** 0.5, 1),
+                         emb.tobytes(),
+                         int(round(f.age)) if f.age is not None else None,
+                         f.sex))
                 conn.execute(
-                    """INSERT INTO faces(photo_id, bbox, kps, det_score,
-                         face_size, embedding, age, gender)
-                       VALUES(?,?,?,?,?,?,?,?)""",
-                    (r["id"],
-                     json.dumps([round(v, 1) for v in (x1, y1, x2, y2)]),
-                     json.dumps(np.asarray(f.kps, dtype=float).round(1).tolist()),
-                     float(f.det_score),
-                     round(((x2 - x1) * (y2 - y1)) ** 0.5, 1),
-                     emb.tobytes(),
-                     int(round(f.age)) if f.age is not None else None,
-                     f.sex))
-                n_faces += 1
-            conn.execute(
-                "UPDATE photos SET processed_stage=2, updated_at=datetime('now') "
-                "WHERE id=?", (r["id"],))
+                    "UPDATE photos SET processed_stage=2, updated_at=datetime('now') "
+                    "WHERE id=?", (r["id"],))
+            n_faces += len(faces)
         except Exception as e:
             n_err += 1
             conn.execute("UPDATE photos SET error=? WHERE id=?",

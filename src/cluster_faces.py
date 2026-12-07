@@ -19,7 +19,8 @@ import html
 import json
 import sys
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
+from datetime import datetime
 from itertools import combinations
 from pathlib import Path
 
@@ -56,7 +57,14 @@ def renumber(labels: np.ndarray) -> np.ndarray:
 
 def cluster_once(embs: np.ndarray, sim: float, min_samples: int,
                  merge_sim: float) -> np.ndarray:
-    """Pass1: DBSCAN on L2-normalized vectors; Pass2: centroid merge."""
+    """两遍聚类，返回从 1 开始连续编号的簇号（-1 仍表示噪声）。
+
+    第一遍在 L2 归一化向量上跑 DBSCAN：欧氏距离阈值由余弦阈值换算
+    （eps = sqrt(2 - 2*sim)），密度可达的脸归入同一核心簇。
+    第二遍按簇间平均成对相似度做并查集合并：两簇全体成员两两相似度的均值
+    达到 merge_sim 就把两簇合并，因此聚类准则是平均链接，而不是质心单链，
+    也不是单个质心向量之间的相似度。
+    """
     eps = (2.0 - 2.0 * sim) ** 0.5
     labels = DBSCAN(eps=eps, min_samples=min_samples,
                     metric="euclidean", n_jobs=-1).fit_predict(embs)
@@ -207,6 +215,14 @@ def attach_noise(embs: np.ndarray, labels: np.ndarray, attach_sim: float,
     - 性别强反证：脸的性别与簇内多数性别明确不同 => 跳过;
     - attach_sim <= 0 表示关闭。
     返回吸附张数。
+
+    顺序语义：吸附是就地改写 labels，并把该脸立即计入所属簇的向量和、成员
+    计数与性别计数，故后续噪声脸看到的簇统计量已包含先前的吸附结果。这与
+    逐张重扫簇内成员求均值的结果一致，但避免了重复扫描。
+
+    复杂度：循环外只扫描一遍标签数组建立簇号到成员的映射，并为每个簇维护
+    均值向量；每张噪声脸只做一次矩阵乘法（均值矩阵乘以该脸嵌入）即得到它
+    相对全部簇的平均链接相似度，吸附后仅增量更新被改写的那一个簇。
     """
     if not attach_sim or attach_sim <= 0:
         return 0
@@ -214,27 +230,67 @@ def attach_noise(embs: np.ndarray, labels: np.ndarray, attach_sim: float,
     cids = sorted({int(x) for x in labels} - {-1})
     if not len(noise_idx) or not cids:
         return 0
+
+    n_cl = len(cids)
+    pos = {c: k for k, c in enumerate(cids)}
+    members: list = [[] for _ in range(n_cl)]
+    for i, lab in enumerate(labels):       # 唯一一次整表扫描，取代簇内 np.where
+        k = pos.get(int(lab))
+        if k is not None:
+            members[k].append(i)
+
+    dim = int(embs.shape[1])
+    sums = np.zeros((n_cl, dim), np.float64)     # 分簇 running sum，吸附后增量累加
+    cnts = np.zeros(n_cl, np.int64)              # 分簇成员计数
+    tallies: list = [dict() for _ in range(n_cl)]   # 分簇性别计数
+    gcode: dict = {}                             # 性别字符串到整数编码
+    major_code = np.full(n_cl, -1, np.int32)     # 分簇多数性别编码，-1 表示无证据
+    g_arr = None if genders is None else np.asarray(genders, dtype=object)
+
+    def code_of(g) -> int:
+        """取性别字符串的整数编码，未登记过的取值边用边登记。"""
+        c = gcode.get(g)
+        if c is None:
+            c = gcode[g] = len(gcode)
+        return c
+
+    def refresh_major(k: int) -> None:
+        """重算第 k 个簇的多数性别编码，无性别证据时置 -1。"""
+        t = tallies[k]
+        major_code[k] = code_of(max(t, key=t.get)) if t else -1
+
+    for k in range(n_cl):
+        idxs = np.asarray(members[k], dtype=np.int64)
+        cnts[k] = idxs.size
+        sums[k] = embs[idxs].sum(axis=0, dtype=np.float64)
+        if g_arr is not None:
+            tallies[k] = {g: c for g, c in Counter(g_arr[idxs]).items() if g}
+            refresh_major(k)
+    # 均值向量为零（成员向量相互抵消）时相似度恒为 0，低于任何正的 attach_sim，
+    # 因此零质心簇永不被吸附；此处也不必担心除零，簇内成员数始终为正。
+    means = sums / cnts[:, None]
+
     n = 0
     for i in noise_idx:
-        best_c, best_s = None, -1.0
-        for c in cids:
-            idxs = np.where(labels == c)[0]
-            if genders is not None:
-                gme = genders[i]
-                cnt: dict = {}
-                for j in idxs:
-                    g = genders[j]
-                    if g:
-                        cnt[g] = cnt.get(g, 0) + 1
-                gmaj = max(cnt, key=cnt.get) if cnt else None
-                if gme and gmaj and gme != gmaj:
-                    continue
-            s = float(embs[idxs].mean(axis=0) @ embs[i])
-            if s > best_s:
-                best_c, best_s = c, s
-        if best_c is not None and best_s >= attach_sim:
-            labels[i] = best_c
-            n += 1
+        i = int(i)
+        scores = means @ embs[i].astype(np.float64)  # 一次矩阵乘得到该脸的全部相似度
+        if g_arr is not None and genders[i]:
+            mc = gcode.get(genders[i], -1)
+            scores = np.where((major_code < 0) | (major_code == mc),
+                              scores, -np.inf)
+        k = int(np.argmax(scores))
+        best_s = float(scores[k])
+        if not np.isfinite(best_s) or best_s < attach_sim:
+            continue                    # 全部候选被性别否证或均未达标
+        labels[i] = cids[k]
+        sums[k] += embs[i]              # 增量更新: 只动被吸附的那一个簇
+        cnts[k] += 1
+        means[k] = sums[k] / cnts[k]
+        if g_arr is not None and genders[i]:
+            g = genders[i]
+            tallies[k][g] = tallies[k].get(g, 0) + 1
+            refresh_major(k)
+        n += 1
     return n
 
 
@@ -245,12 +301,112 @@ def min_pair_sim(embs: np.ndarray, idxs) -> float:
     return float((m @ m.T).min())
 
 
+RECLAIM_SIM = 0.80      # 重聚类后按质心余弦认领旧命名的门槛
+
+
+def backup_before_recluster(conn) -> Path | None:
+    """重聚类破坏旧结果之前，用 VACUUM INTO 把整库备份到 cfg.DATA_DIR。
+
+    文件名形如 backup_recluster_YYYYmmdd_HHMMSS.db，时间戳取本地当前时间。
+    VACUUM INTO 要求目标文件不存在，且不能在事务内执行，故先结束隐式事务；
+    同名文件已存在时跳过，避免同一秒内重复执行覆盖既有备份。返回备份路径，
+    跳过时返回 None。
+    """
+    cfg.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    out = cfg.DATA_DIR / f"backup_recluster_{datetime.now():%Y%m%d_%H%M%S}.db"
+    if out.exists():
+        print(f"backup: 已存在同名文件，跳过 -> {out.resolve()}")
+        return None
+    conn.commit()                    # VACUUM 不能置于事务内
+    conn.execute("VACUUM INTO ?", (str(out),))
+    print(f"backup: {out.resolve()}")
+    return out
+
+
+def snapshot_named_persons(conn) -> list:
+    """破坏性重建 persons 之前快照四个关键列。
+
+    只收录 name 非空的行，也就是人工命名过的簇；centroid 为 NULL 的行照样
+    收录，使 name 与 reviewed 不会因缺质心而丢失，只是无法参与相似度比较。
+    返回 [(cluster_id, name, reviewed, centroid_blob)]。
+    """
+    rows = conn.execute(
+        """SELECT cluster_id, name, reviewed, centroid FROM persons
+           WHERE name IS NOT NULL AND TRIM(name) <> ''""").fetchall()
+    return [(int(r["cluster_id"]), str(r["name"]), int(r["reviewed"] or 0),
+             r["centroid"]) for r in rows]
+
+
+def _centroid_vec(blob) -> np.ndarray | None:
+    """质心 BLOB 还原为 float32 向量，缺失或维度不符时返回 None。"""
+    if not blob:
+        return None
+    vec = np.frombuffer(blob, dtype=np.float32)
+    return vec if vec.shape[0] == cfg.EMBED_DIM else None
+
+
+def reclaim_names(conn, old: list) -> None:
+    """按质心余弦把旧命名贪心一对一认领回重建后的 persons 行。
+
+    两侧质心都是 L2 归一化的 512 维 float32，点积即余弦。按相似度降序取对，
+    仅当余弦不小于 RECLAIM_SIM 且旧簇与新区簇均未被认领时建立映射，然后回写
+    name 与 reviewed。只写这两列而不改簇号，因此可反复执行。
+    """
+    new = conn.execute("SELECT cluster_id, centroid FROM persons").fetchall()
+    if not old or not new:
+        print(f"name reclaim: 认领 0 个有名簇，未认领丢失 {len(old)} 个（无可比候选）")
+        return
+    n_old, n_new = len(old), len(new)
+    old_mat = np.zeros((n_old, cfg.EMBED_DIM), np.float32)
+    new_mat = np.zeros((n_new, cfg.EMBED_DIM), np.float32)
+    old_ok = np.zeros(n_old, bool)
+    new_ok = np.zeros(n_new, bool)
+    for k, item in enumerate(old):
+        vec = _centroid_vec(item[3])
+        if vec is not None:
+            old_mat[k], old_ok[k] = vec, True
+    for k, r in enumerate(new):
+        vec = _centroid_vec(r["centroid"])
+        if vec is not None:
+            new_mat[k], new_ok[k] = vec, True
+
+    hits: list = []
+    if old_ok.any() and new_ok.any():
+        sim = old_mat @ new_mat.T            # 质心已归一化，点积即余弦
+        used_old = np.zeros(n_old, bool)
+        used_new = np.zeros(n_new, bool)
+        for flat in np.argsort(-sim, axis=None):     # 相似度降序遍历全部旧新对
+            a, b = divmod(int(flat), n_new)
+            if not (old_ok[a] and new_ok[b]):
+                continue
+            if used_old[a] or used_new[b]:
+                continue
+            s = float(sim[a, b])
+            if s < RECLAIM_SIM:
+                break                        # 降序，后续对只会更小
+            used_old[a] = used_new[b] = True
+            hits.append((a, b, s))
+    for a, b, _s in hits:
+        _cid, name, reviewed, _blob = old[a]
+        conn.execute(
+            "UPDATE persons SET name=?, reviewed=?, updated_at=datetime('now') "
+            "WHERE cluster_id=?", (name, reviewed, int(new[b]["cluster_id"])))
+    print(f"name reclaim: 成功认领 {len(hits)} 个有名簇，"
+          f"未能认领而丢失 {len(old) - len(hits)} 个 "
+          f"(质心余弦 >= {RECLAIM_SIM}, 候选 {n_old} 旧 x {n_new} 新)")
+
+
 def do_cluster(conn, sim: float, attach_sim: float, pair_sim: float) -> int:
     rows, embs = load_qualifying(conn)
     print(f"qualifying faces: {len(rows)}")
     if len(rows) < 2:
         print("not enough faces to cluster")
         return 1
+    # 破坏性重建之前先留退路：整库备份 + 有名行快照，避免丢失人工命名与复核标记
+    backup_before_recluster(conn)
+    named_old = snapshot_named_persons(conn)
+    if named_old:
+        print(f"已命名人物(待认领): {len(named_old)}")
     t0 = time.perf_counter()
     labels = cluster_once(embs, sim, cfg.DBSCAN_MIN_SAMPLES, cfg.MERGE_SIM)
     n_attach = attach_noise(embs, labels, attach_sim,
@@ -282,6 +438,7 @@ def do_cluster(conn, sim: float, attach_sim: float, pair_sim: float) -> int:
             """INSERT INTO persons(cluster_id, rep_face_id, face_count,
                  centroid, updated_at) VALUES(?,?,?,?,datetime('now'))""",
             (cid, rep["id"], len(members), cent.astype(np.float32).tobytes()))
+    reclaim_names(conn, named_old)
     conn.commit()
 
     weak = {cid: min_pair_sim(embs, [i for i, _ in members])

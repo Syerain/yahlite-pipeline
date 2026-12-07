@@ -1,0 +1,72 @@
+# yah!lite labeling pipeline - 依赖清单
+#
+# 版本表导出自本项目已验证可用的冻结环境: CPython 3.10.21, win-64。
+# 全部条目使用精确固定 (==), 不使用范围约束, 以便换机重建时行为可复现。
+#
+# 安装顺序建议（Windows PowerShell, 在仓库根目录执行）:
+#   python -m pip install --extra-index-url https://download.pytorch.org/whl/cu121 -r requirements.txt
+# --extra-index-url 只用于解析 torch 与 torchvision 的 +cu121 本地版本标签;
+# 若已单独装好这两个包, 其余条目可直接用官方 PyPI 安装。
+#
+# 安装后自检（不写数据库, 只探测 CUDA 与算子）:
+#   python src/verify_face.py <一张人脸照片>
+#
+
+
+# ---------- 直接依赖: 源码 import 的目标, 以及模型栈在 import 时立即加载的顶层包 ----------
+insightface==0.7.3
+onnxruntime-gpu==1.19.2
+torch==2.5.1+cu121
+transformers==5.17.0
+opencv-python==4.11.0.86
+Pillow==12.3.0
+imagehash==4.3.2
+scikit-learn==1.7.2
+numpy==1.26.4
+tokenizers==0.23.2
+huggingface-hub==1.31.0
+safetensors==0.8.0
+onnx==1.22.0
+
+
+# ---------- 传递依赖: 已被上面的包引入, 为保证可复现性一并固定 ----------
+scipy==1.15.3
+torchvision==0.20.1+cu121
+albumentations==2.0.8
+easydict==1.13
+prettytable==3.18.0
+tqdm==4.70.1
+flatbuffers==25.12.19
+protobuf==7.36.1
+sympy==1.13.1
+mpmath==1.3.0
+networkx==3.4.2
+filelock==3.32.3
+fsspec==2026.7.0
+requests==2.34.2
+matplotlib==3.10.9
+
+
+# ---------- 三条必须遵守的安装说明 ----------
+#
+# 1. CUDA 12 构建与 DLL 搜索路径
+#    torch 与 onnxruntime-gpu 均为 CUDA 12 构建。config.py 的 ensure_cuda_dlls()
+#    会把 torch\lib 加入 DLL 搜索路径, 因为 cudart64_12.dll、cublas64_12.dll、
+#    cudnn64_9.dll 只随 torch 分发, 不在系统 PATH 上, 而 onnxruntime-gpu 1.19.2
+#    会按名字直接加载它们。因此配置能生效的前提是: 同一环境中同时安装了 torch
+#    与 onnxruntime-gpu, 且 ensure_cuda_dlls() 在本进程第一次 import onnxruntime
+#    或 insightface 之前被调用 (face_extract.py 与 verify_face.py 已在模块顶部调用)。
+#
+# 2. +cu121 变体不在官方 PyPI
+#    官方 PyPI 不含 +cu121 变体, torch 与 torchvision 需从
+#    https://download.pytorch.org/whl/cu121 安装。等价的两步写法:
+#       python -m pip install --index-url https://download.pytorch.org/whl/cu121 ^
+#           torch==2.5.1+cu121 torchvision==0.20.1+cu121
+#       python -m pip install -r requirements.txt
+#    直接执行 python -m pip install -r requirements.txt 会在 torch==2.5.1+cu121
+#    这一行报 "No matching distribution found", 因为默认索引上只有 2.5.1。
+#
+# 3. Python 版本下限为 3.10
+#    源码使用了 X | Y 形式的类型联合语法 (PEP 604, 例如 db.py 的
+#    sqlite3.Connection | None 与 face_extract.py 的 str | None), 该语法在
+#    Python 3.10 起才有运行时定义, 因此下限为 3.10。本项目已验证环境为 3.10.21。

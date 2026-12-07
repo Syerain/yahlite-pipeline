@@ -93,8 +93,6 @@ def process_one(conn, path: Path) -> str:
         (str(path),)).fetchone()
     if row and row["file_hash"] == fhash and row["processed_stage"] >= 1:
         return "skip"
-    if row:  # 文件内容变了 -> 删掉重来（faces 级联删除）
-        conn.execute("DELETE FROM photos WHERE id=?", (row["id"],))
 
     img = decode_pil(path)
     w, h = img.size
@@ -105,22 +103,48 @@ def process_one(conn, path: Path) -> str:
     thumb.thumbnail((THUMB_MAX_SIDE, THUMB_MAX_SIDE))
     thumb_path = cfg.THUMBS_DIR / f"{fhash[:32]}.jpg"
     thumb.save(str(thumb_path), "JPEG", quality=THUMB_JPEG_Q)
+    qscore = quality_score(img)
 
+    if row is None:
+        # 路径未登记过 -> 插入新行。
+        conn.execute(
+            """INSERT INTO photos(path, filename, ext, file_hash, file_size, mtime,
+                 width, height, phash, shot_time, gps_lat, gps_lon, camera,
+                 orientation, quality_score, thumb_path, processed_stage)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,
+                 1)""",
+            (str(path), path.name, path.suffix.lower(), fhash,
+             st.st_size, st.st_mtime, w, h, phash,
+             exif["shot_time"], exif["gps_lat"], exif["gps_lon"], exif["camera"],
+             exif["orientation"], qscore, str(thumb_path)))
+        return "ok"
+
+    # 路径已登记但内容变了 -> 原地更新，绝不删行。
+    # 保留 id 与人工归属 person_id/person_score；随内容失效的字段整体刷新。
+    # image_uid 的算式与 db.init_db 完全一致（同一个 SQL 表达式，同一份
+    # file_hash），只是把常量换成绑定参数，因此两者对同一内容必然同值。
+    conn.execute("DELETE FROM faces WHERE photo_id=?", (row["id"],))
     conn.execute(
-        """INSERT INTO photos(path, filename, ext, file_hash, file_size, mtime,
-             width, height, phash, shot_time, gps_lat, gps_lon, camera,
-             orientation, quality_score, thumb_path, processed_stage)
-           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,
-             1)""",
-        (str(path), path.name, path.suffix.lower(), fhash,
-         st.st_size, st.st_mtime, w, h, phash,
-         exif["shot_time"], exif["gps_lat"], exif["gps_lon"], exif["camera"],
-         exif["orientation"], quality_score(img), str(thumb_path)))
+        """UPDATE photos SET filename=?, ext=?, file_hash=?, file_size=?, mtime=?,
+             width=?, height=?, phash=?, shot_time=?, gps_lat=?, gps_lon=?,
+             camera=?, orientation=?, quality_score=?, thumb_path=?,
+             image_uid='i' || substr(?, 1, 24), scene_emb=NULL,
+             processed_stage=1, error=NULL, updated_at=datetime('now')
+           WHERE id=?""",
+        (path.name, path.suffix.lower(), fhash, st.st_size, st.st_mtime,
+         w, h, phash, exif["shot_time"], exif["gps_lat"], exif["gps_lon"],
+         exif["camera"], exif["orientation"], qscore, str(thumb_path),
+         fhash, row["id"]))
     return "ok"
 
 
 def mark_duplicates(conn) -> int:
-    """精确重复(同 file_hash) + pHash 近重复(hamming<=8)，保留最大分辨率。"""
+    """精确重复(同 file_hash) + pHash 近重复(hamming<=8)，保留最大分辨率。
+
+    幂等：每次调用先整体清空标记再全量重算，因此结果不依赖历史调用顺序，
+    删除保留者后其余副本也能在下次调用中复活。
+    """
+    conn.execute("UPDATE photos SET is_dup=0, dup_of=NULL")
     # pass 1: exact
     dup_n = 0
     for (fh,) in conn.execute(
@@ -146,21 +170,34 @@ def mark_duplicates(conn) -> int:
     bits = np.array([[1.0 if c == "1" else 0.0 for c in
                       format(int(r["phash"], 16), "064b")] for r in rows],
                     dtype=np.float32)
+    # 逐行 popcount 预算一次，块内广播复用：|A| + |B| - 2|A(交)B| 对任意
+    # popcount 都等于真汉明距离；此前的 64 - 点积只数共同 1 位，在 0/1
+    # 编码下与距离无关（等 popcount 时恒等于 32 + 距离/2，阈值 8 不可达）。
+    pops = bits.sum(axis=1)
+    marked: set[int] = set()      # 本轮已出局的行，等价于回查 is_dup=1
+    pairs: list[tuple[int, int]] = []   # (keeper, loser)
     for i0 in range(0, len(ids), 512):
-        sim = bits[i0:i0 + 512] @ bits.T              # (chunk, N)
-        ham = 64.0 - sim
+        dot = bits[i0:i0 + 512] @ bits.T               # (chunk, N) = |A(交)B|
+        ham = pops[i0:i0 + 512, None] + pops[None, :] - 2.0 * dot
         for ri, row in enumerate(ham):
-            for j in np.where((row <= PHASH_DUP_HAMMING) & (ids != ids[i0 + ri]))[0]:
-                a, b = int(ids[i0 + ri]), int(ids[j])
-                if a == b:
-                    continue
-                dup = conn.execute("SELECT is_dup FROM photos WHERE id=?", (b,)).fetchone()
-                if dup["is_dup"]:
+            a = int(ids[i0 + ri])
+            if a in marked:
+                continue                              # 已出局不再作为候选
+            # 真汉明值同样以 <= 阈值 为判据；ids != a 排除自身配对
+            # （自配对距离恒为 0，必须显式剔除），marked 排除已判重行。
+            for j in np.where((row <= PHASH_DUP_HAMMING) & (ids != a))[0]:
+                b = int(ids[j])
+                if b in marked:
                     continue                          # 已经是重复了
                 keeper, loser = (a, b) if px[i0 + ri] >= px[j] else (b, a)
-                conn.execute("UPDATE photos SET is_dup=1, dup_of=? WHERE id=?",
-                             (keeper, loser))
-                dup_n += 1
+                pairs.append((keeper, loser))
+                marked.add(loser)
+                if loser == a:
+                    break                             # a 已出局，后续配对无意义
+    if pairs:
+        conn.executemany(
+            "UPDATE photos SET is_dup=1, dup_of=? WHERE id=?", pairs)
+        dup_n += len(pairs)
     conn.commit()
     return dup_n
 

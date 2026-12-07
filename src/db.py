@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
+from pathlib import Path
 
 import config as cfg
 
@@ -75,7 +76,8 @@ CREATE INDEX IF NOT EXISTS idx_faces_cluster ON faces(cluster_id);
 
 
 def connect(db_path=None) -> sqlite3.Connection:
-    db_path = db_path or cfg.DB_PATH
+    # 显式转成 Path: 调用方常直接传字符串路径, 而下一行需要 .parent。
+    db_path = Path(db_path) if db_path is not None else cfg.DB_PATH
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
