@@ -1,0 +1,67 @@
+/* 设计令牌集中处，组件内不得出现字面颜色值 */
+:root {
+  /* 中性浅色底：正文 #15181b 对其对比度 16.3:1，次要文字 7.4:1 */
+  --color-bg: #f4f5f6;
+  --color-surface: #ffffff;
+  --color-surface-sunken: #e9ebed;
+  --color-surface-hover: #eceff2;
+  --color-surface-active: #e2e6ea;
+  --color-text: #15181b;
+  --color-text-muted: #424a51;
+  --color-text-inverse: #ffffff;
+  --color-border: #d3d8dc;
+  --color-border-strong: #aeb6bd;
+  --color-border-subtle: #e2e6ea;
+
+  /* 强调与状态 */
+  --color-accent: #1a4f9c;
+  --color-accent-text: #143f7d;
+  --color-accent-hover: #143f7d;
+  --color-accent-bg: #e6eefb;
+  --color-accent-border: #9db8e0;
+  --color-danger: #a02118;
+  --color-danger-bg: #fbeae8;
+  --color-danger-border: #e4b3ae;
+  --color-success: #14512f;
+  --color-success-bg: #e6f2ea;
+  --color-warning: #7a4a00;
+  --color-warning-bg: #fbf0dd;
+  --color-warning-border: #e2c48f;
+  --color-overlay: rgba(18, 22, 26, 0.72);
+
+  /* 字体：正文 12px，组编码与编号用等宽 */
+  --font-ui: -apple-system, "Segoe UI", "Microsoft YaHei", "PingFang SC",
+    "Noto Sans CJK SC", sans-serif;
+  --font-mono: "Cascadia Mono", Consolas, "SFMono-Regular", Menlo, monospace;
+  --font-size: 12px;
+  --line-height: 16px;
+
+  /* 4px 栅格 */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  /* 尺寸与形状 */
+  --radius: 2px;
+  --border-width: 1px;
+  --thumb-size: 96px;
+  --card-width: 112px;
+  --row-height: 28px;
+  --control-height: 24px;
+  --header-height: 40px;
+  --sidebar-width: 264px;
+  --pagination-height: 40px;
+  --menu-width: 152px;
+
+  /* 唯一允许的过渡：悬停背景色 */
+  --transition-hover: background-color 120ms linear;
+
+  /* 层级 */
+  --z-menu: 30;
+  --z-modal: 40;
+  --z-toast: 50;
+}

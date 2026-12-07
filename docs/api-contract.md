@@ -67,7 +67,7 @@ type Stats = {
 ### GET /api/photos
 
 查询参数：
-- `pool`：`noise` | `solo` | `nonperson` | 组编号的十进制字符串。缺省为 `noise`。
+- `pool`：`grouped` | `noise` | `solo` | `nonperson` | 组编号的十进制字符串。缺省为 `noise`。
 - `page`：从 0 开始的分页序号。每页固定 80 张。
 
 ```ts
@@ -76,6 +76,7 @@ type Stats = {
 
 池的判定口径（与后端 SQL 一致，前端不得自行推导）：
 - 有效组号 `gid = COALESCE(photos.person_id, 该照片内出现次数最多的人脸簇号)`。
+- `grouped`：`gid IS NOT NULL` 且 `gid != -2`，跨组的聚合池，与 `stats.grouped` 口径一致。
 - `noise`：`gid IS NULL` 且（有人脸 或 `has_person = 1`）。
 - `nonperson`：`gid IS NULL` 且 无人脸 且 非人像。
 - `solo`：`gid = -2`。
@@ -83,11 +84,10 @@ type Stats = {
 
 ### GET /api/sort_state
 
-机械分拣工作台的只读快照。
+机械分拣工作台的只读快照。不返回照片明细，噪声照片一律通过 `/api/photos?pool=noise&page=N` 分页获取。
 
 ```ts
 {
-  noise: Photo[];
   noise_total: number;
   groups: { id: number; name: string; members: number; preview: string }[];
 }
@@ -224,11 +224,13 @@ type Stats = {
     uids: string[];
     n_faces: number;
     n_photos: number;
-    thumbs: string[];             // 至多 6 张代表图
+    thumbs: string[];             // 至多 6 张代表图，不含空字符串
   }[];
   noise_faces: number;
 }
 ```
+
+`thumbs` 已在后端过滤掉没有缩略图的照片，因此数组可能短于 6，前端按实际长度排布，不得假定定长。
 
 ### POST /api/accept_subgroups
 
@@ -240,6 +242,8 @@ type Stats = {
 // 响应
 { ok: true; created: { id: number; name: string; faces: number }[] }
 ```
+
+`created` 允许为空数组：当请求里的 `face_ids` 全为空、或这些脸在库中已不存在时，没有新组诞生，但请求本身并未失败，故仍返回 `ok: true`。前端应据此提示"没有新建组"，而不是当作错误。
 
 ## 静态资源
 

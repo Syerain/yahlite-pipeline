@@ -69,7 +69,9 @@ SKIP_PREPROCESS = "preprocess 无法导入: {}".format(_PREPROCESS_ERR)
 
 # photos 表的稳定列数（db.SCHEMA 的列加 init_db 的迁移列）。它是表结构的回归基线，
 # 若未来增删列，此断言会明确报出差异，提示同步修订本用例。
-PHOTOS_COLUMN_COUNT = 34
+# 28 = 原 34 列减去 6 个无写入者的死列（objects、tags、embedding、ocr_text、
+# ocr_done、vlm_desc），它们已由 init_db 的迁移删除。
+PHOTOS_COLUMN_COUNT = 28
 
 
 def _hamming(a: int, b: int) -> int:

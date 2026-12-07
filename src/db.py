@@ -28,17 +28,11 @@ CREATE TABLE IF NOT EXISTS photos (
     quality_score   REAL,
     thumb_path      TEXT,
     processed_stage INTEGER NOT NULL DEFAULT 0,
-    objects         TEXT,
-    tags            TEXT,
-    embedding       BLOB,
     scene_emb       BLOB,
     image_uid       TEXT,
     person_id       INTEGER,
     person_score    REAL,
     has_person      INTEGER,
-    ocr_text        TEXT    NOT NULL DEFAULT '',
-    ocr_done        INTEGER NOT NULL DEFAULT 0,
-    vlm_desc        TEXT    NOT NULL DEFAULT '',
     error           TEXT,
     created_at      TEXT    NOT NULL DEFAULT (datetime('now')),
     updated_at      TEXT
@@ -74,6 +68,11 @@ CREATE INDEX IF NOT EXISTS idx_faces_photo   ON faces(photo_id);
 CREATE INDEX IF NOT EXISTS idx_faces_cluster ON faces(cluster_id);
 """
 
+# 历史遗留的死列: 建表时预留, 但全仓库从无写入者与读取者。init_db 会把它们从
+# 已有库中删除, 新建库的 SCHEMA 也不再包含它们。
+DEAD_PHOTO_COLUMNS = ("objects", "tags", "embedding", "ocr_text", "ocr_done",
+                      "vlm_desc")
+
 
 def connect(db_path=None) -> sqlite3.Connection:
     # 显式转成 Path: 调用方常直接传字符串路径, 而下一行需要 .parent。
@@ -97,6 +96,12 @@ def init_db(conn: sqlite3.Connection | None = None) -> None:
     for col, ctype in new_cols.items():
         if col not in cols:            # 旧库平滑迁移
             conn.execute(f"ALTER TABLE photos ADD COLUMN {col} {ctype}")
+    # 精简历史库: 下列六列自建表起从未有写入者, 保留只会让 schema 宣称并不存在
+    # 的功能, 误导接手者。photos.embedding 与人脸向量无关, 后者存于
+    # faces.embedding, 故一并删除。SQLite 3.35 起支持 DROP COLUMN。
+    for col in DEAD_PHOTO_COLUMNS:
+        if col in cols:
+            conn.execute(f"ALTER TABLE photos DROP COLUMN {col}")
     pcols = [r["name"] for r in conn.execute("PRAGMA table_info(persons)")]
     if "reviewed" not in pcols:
         conn.execute("ALTER TABLE persons "

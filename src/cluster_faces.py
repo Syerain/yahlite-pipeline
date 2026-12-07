@@ -29,6 +29,7 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 import config as cfg
 import db
 import scene
+import webapi
 
 import numpy as np
 from PIL import Image
@@ -439,6 +440,8 @@ def do_cluster(conn, sim: float, attach_sim: float, pair_sim: float) -> int:
                  centroid, updated_at) VALUES(?,?,?,?,datetime('now'))""",
             (cid, rep["id"], len(members), cent.astype(np.float32).tobytes()))
     reclaim_names(conn, named_old)
+    # 重建出的组尚无组编码: 在写入路径内一次分配完毕, 使 GET /api/state 无需写库
+    webapi.ensure_group_codes(conn)
     conn.commit()
 
     weak = {cid: min_pair_sim(embs, [i for i, _ in members])

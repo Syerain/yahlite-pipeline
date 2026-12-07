@@ -20,7 +20,7 @@
 - 服装、姿态与动作、全局频繁人脸统计、NSFW 评级。
 - OCR 文本与 VLM 图像描述。
 
-对应到 `photos` 表，`tags`、`objects`、`ocr_text`、`ocr_done`、`vlm_desc`、`embedding` 六列目前无任何写入者；`scene_emb`、`person_id`、`person_score`、`has_person` 有写入者。人脸向量写在 `faces.embedding`，与 `photos.embedding` 无关。
+对应到 `photos` 表，原先预留的 `tags`、`objects`、`ocr_text`、`ocr_done`、`vlm_desc`、`embedding` 六列因从无写入者已被移除，`init_db()` 会把历史库中的这六列一并删除。`scene_emb`、`person_id`、`person_score`、`has_person` 有真实写入者。人脸向量写在 `faces.embedding`，与 `photos` 表无关。
 
 ## 2. 环境准备
 
@@ -61,16 +61,30 @@ SigLIP2 场景向量：
 - `scene.py`：场景工具。`build_tight_sets()` 算紧套图连通分量，结果在模块内按数据库标识、向量行数、最大 id 与阈值四元组缓存，并提供 `clear_cache()` 供写入方在数据变更后清空；`scene_attach()` 用套图证据吸附单脸照片的噪声脸；`scene_pair()` 在同套图内做噪声与噪声配对成新组。
 - `scene_embed.py`：SigLIP2 场景向量写入，以及 `--person-score` 零样本人像打分。
 - `verify_face.py`：冒烟测试。对 `input/` 全部图片或指定图片跑一次检测，打印活跃 provider、耗时、人脸尺寸与向量范数；GPU 未启用或未检出人脸时返回非零。
-- `webui.py`：纯标准库复核工作台，HTTP 服务与页面内嵌在同一文件中，另含人工分组导出、导入与 WAL 检查点。
+- `webui.py`：传输层。命令行入口、静态资源服务与 SPA 回退、请求解析与分发，不含任何业务逻辑，也不内嵌 HTML、CSS 或 JavaScript。
+- `webapi.py`：领域层。全部端点处理函数与 `dispatch()` 路由表，纯逻辑，不含 HTTP 对象，可被测试直接调用。
+
+前端工程 `frontend`（Vue 3 加 Vite 加 TypeScript）：
+
+- `src/views/`：`WorkbenchView.vue` 复核工作台，`SortView.vue` 机械分拣。
+- `src/components/`：照片网格与卡片、组列表、操作条、灯箱、右键菜单、确认框、提示。
+- `src/composables/`：分组、分页池、选择集、提示四类可复用状态。
+- `src/styles/tokens.css`：设计令牌的唯一来源，组件内不得出现字面颜色值。
+- `src/api/`：请求封装与契约类型，口径与 `docs/api-contract.md` 一致。
+
+文档 `docs`：
+
+- `api-contract.md`：全部端点的字段与语义，是后端与前端之间的唯一约定。
+- `refactor-assessment.md`：WebUI 重构的保留、重构、精简三份清单与实施风险。
 
 运行时目录（均在 `.gitignore` 内，不随仓库分发）：
 
 - `input/`：待处理照片。可被环境变量 `YAHLITE_INPUT` 指向别处。
 - `data/`：`photos.db`、`thumbnails/`、`faces/`、`review.html`、`person_map.csv`、备份与人工分组快照。
 - `logs/`：各脚本重定向输出（如 `preprocess.log`、`webui.log`）。
-- `models/`：手工放置的 SigLIP2 权重。
+- `models/`：SigLIP2 权重。可指向外部目录，本机即以目录联接方式挂到 `H:\yah\model\siglip2-so400m-patch14-384`，避免在开发盘占用 4.3 GB。
 
-`dbware/` 与 `workloads/` 两个目录当前为空，用途未定义，也不在 `.gitignore` 内。
+前端构建产物 `frontend/dist` 与 `frontend/node_modules` 同样在 `.gitignore` 内，克隆后须自行构建，命令见第 6 节。
 
 ## 5. 流水线阶段
 
@@ -151,12 +165,25 @@ python webui.py
 
 `webui.py`：
 
-- `python webui.py`：在 `127.0.0.1:8765` 启动工作台（端口来自 `config.WEBUI_PORT`），Ctrl+C 停止。
+- `python webui.py`：在 `127.0.0.1:8766` 启动工作台（端口来自 `config.WEBUI_PORT`），Ctrl+C 停止。8765 已被本机另一服务占用，故默认端口取 8766。
 - `python webui.py --export <csv>`：导出人工分组快照，列为 `image_uid,filename,group_id,group_name,source`；`source` 为 `manual` 表示人工指定，`machine` 表示仅有机器聚类来源，`unassigned` 表示未归属。
 - `python webui.py --import-assignments <csv>`：按 `image_uid` 恢复人工分组，只处理 `source == manual` 的行；组按 `group_name` 复用或重建，因此与组编号重排无关，适合重聚类或换库之后使用。
 - `python webui.py --checkpoint`：执行 `PRAGMA wal_checkpoint(TRUNCATE)`，备份前使用。
+- `python webui.py --assign-codes`：为历史遗留的未命名组一次性分配组编码。组编码的分配已从读取路径移出，现在只发生在聚类重建之后、新建组接口与该维护命令中。
 
-工作台内部要点：组编码格式为 `G-EE-` 加五位数字（`GROUP_BATCH` 为 `EE`，`GROUP_DIGITS` 为 5），未命名的组在打开页面时现场分配；旧的四位编号 `G-1703` 会在启动时幂等地升位成 `G-EE-01703`。照片池分四类：已归组、噪声池（未归组但有人脸或 `has_person=1`）、独立组（`person_id = -2`）、非人像池（未归组且无人脸、非人像）。接口包括 `/api/state`、`/api/photos`、`/api/move`、`/api/split`、`/api/confirm`、`/api/del_group`、`/api/rename`、`/api/new_group`、`/api/rand_name`、`/api/recommend`、`/api/triage_suggest`、`/api/subdivide`、`/api/accept_subgroups`、`/api/sort_state`，以及缩略图路由 `/thumbs/<file>` 与原图路由 `/image/<image_uid>`。
+工作台内部要点：组编码格式为 `G-EE-` 加五位数字（`GROUP_BATCH` 为 `EE`，`GROUP_DIGITS` 为 5），`name` 为空的组界面上以 `#<id>` 兜底显示；旧的四位编号 `G-1703` 会在启动时幂等地升位成 `G-EE-01703`。照片池分五类：已归组聚合池 `grouped`（跨组浏览，口径与统计中的已归组数一致）、噪声池 `noise`（未归组但有人脸或 `has_person=1`）、独立组 `solo`（`person_id = -2`）、非人像池 `nonperson`（未归组且无人脸、非人像），以及按组号取单个组。全部接口的字段与语义见 `docs/api-contract.md`。
+
+前端开发与构建：
+
+```
+cd frontend
+npm install
+npm run build        # 产出 frontend/dist，由 webui.py 直接托管
+npm run typecheck    # vue-tsc 类型检查
+npm run dev          # 开发期热更新，代理 /api、/thumbs、/image 到 127.0.0.1:8766
+```
+
+后端只认 `frontend/dist`。若该目录不存在，`python webui.py` 仍可启动，但访问根路径会返回一段提示构建命令的纯文本。
 
 运行单元测试（标准库 unittest，不需要 pytest）：
 
@@ -215,8 +242,8 @@ python -m unittest discover -s tests -v
 1. 聚类是全量内存计算。`load_qualifying()` 一次性取出所有合格人脸的向量并堆叠为矩阵，DBSCAN 在稠密矩阵上计算邻域，第二遍合并还要对簇两两求平均相似度。现有实现无法扩展到十万级人脸，量级上升需要改为近似最近邻或分批方案。
 2. 重新聚类仍会清空 `persons` 表与 `faces.cluster_id`，但在破坏之前已做两件事：一是用 `VACUUM INTO` 把整库备份到 `data/backup_recluster_YYYYmmdd_HHMMSS.db`；二是快照所有有名簇，重聚后按质心余弦做贪心一对一认领（`RECLAIM_SIM = 0.80`），只回写 `name` 与 `reviewed`，不改簇号。因此一个新簇最多认领一个旧名，当新簇数少于旧有名簇数时必然有名字无法回收，认领与丢失的数目会打印在 `name reclaim` 一行。用真实库实测（166 个有名簇、重聚后 115 个新簇）认领 109 个，达到可认领上限 115 的 94.8%。仍需注意：组号会重排，`photos.person_id` 上的人工归属不在保护范围内，重聚前仍建议执行 `python webui.py --export <csv>`。
 3. 重聚类只清 `faces.cluster_id` 与 `persons`，不清 `photos.person_id`。人工归属会残留为指向已删除组号的悬空引用，展示层仍会优先采用它，因此重聚后建议立即导入备份或人工清理。
-4. `dbware/` 与 `workloads/` 两个目录用途未定义，目前为空，也不在 `.gitignore` 内。
-5. 没有任何 CI。测试只有 `tests/test_pure.py`，覆盖 EXIF 解析、度分秒换算、质量分、标签重编号、聚类与吸附、GT 匹配、套图连通分量等纯函数，使用合成数据，不覆盖数据库写入、GPU 推理与 HTTP 路由。
+4. 前端产物不入版本库。克隆后必须先在 `frontend` 下执行 `npm install` 与 `npm run build`，否则访问根路径只会看到提示构建的纯文本。
+5. 没有任何 CI。测试共三份，`tests/test_pure.py` 覆盖纯函数，`tests/test_db_flow.py` 覆盖插入、原地更新、去重与解码失败四条写路径，`tests/test_cluster_scene.py` 覆盖命名认领、整库备份、套图缓存与场景吸附，合计 83 项，使用合成数据与内存 SQLite。仍不覆盖 GPU 推理与 HTTP 路由，前端也没有任何测试。
 6. 阈值标定于特定域（美颜与亚洲人脸，基于 antelopev2）。换模型、换数据域或换相似度度量后，0.65 这类数值不再成立。
 7. `scene_embed.py` 假定 GPU 可用且为 CUDA 12 构建，代码中没有 CPU 回退，也没有显存不足的批大小自适应。
 8. `scene_pair()` 为新组取 `labels.max() + 1` 作为组号。重聚类后标签重编号为 1 到 N，但 `persons` 表里可能存在更大的历史编号（`--claim` 与工作台新建组都取两侧最大编号加一），因此新组号可能与既有组号重复，该路径没有冲突检查。

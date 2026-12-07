@@ -46,7 +46,7 @@ DBSCAN_MIN_SAMPLES = 3    # 实测@0.65: ms=3 => P=1.000/R=0.935; ms=2 => P=0.92
 SCAN_SIMS = (0.60, 0.65, 0.70, 0.75, 0.80)   # --scan 扫描集（美颜域上移）
 WEAK_LINK_SIM = 0.50      # 簇内最小成对相似度低于此值 => 弱链 ⚠️（疑似混合簇）
 FACES_DIR = DATA_DIR / "faces"               # 复核页用的人脸裁剪图
-WEBUI_PORT = 8765         # 人物复核工作台端口
+WEBUI_PORT = 8766         # 人物复核工作台端口 (8765 已被 semi-paperless-note 占用)
 GROUP_BATCH = "EE"        # 组别批次码(两位大写字母, 开发期固定 EE)
 GROUP_DIGITS = 5          # 组别数字编码位数
 
