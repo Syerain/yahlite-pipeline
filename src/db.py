@@ -61,6 +61,25 @@ CREATE TABLE IF NOT EXISTS persons (
     updated_at   TEXT
 );
 
+-- L0 确定性像素统计。按 docs/roadmap.md 第三节的约定单独建表, 不往 photos 上
+-- 继续加列: photos 刚从 34 列精简到 28 列, 统计量有 17 个, 混进去会让主表既不
+-- 适合整行扫描也不适合逐列筛选。photo_id 既是主键也是外键, 一张照片至多一行,
+-- 重复计算时由 INSERT OR REPLACE 整行覆盖; 照片被删除时随外键级联清理。
+CREATE TABLE IF NOT EXISTS photo_metrics (
+    photo_id      INTEGER PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE,
+    sat_mean      REAL, sat_std REAL,
+    val_mean      REAL, val_std REAL,
+    luma_mean     REAL, luma_std REAL,
+    exposure      REAL,
+    gray_ratio    REAL, clipped_ratio REAL, is_grayscale INTEGER,
+    hue_mean      REAL, hue_spread REAL,
+    warm_ratio    REAL, color_temp REAL,
+    palette_conc  REAL,
+    aspect        REAL,
+    is_screenshot INTEGER,
+    computed_at   TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE INDEX IF NOT EXISTS idx_photos_stage  ON photos(processed_stage);
 CREATE INDEX IF NOT EXISTS idx_photos_phash  ON photos(phash);
 CREATE INDEX IF NOT EXISTS idx_photos_fhash  ON photos(file_hash);
@@ -106,11 +125,20 @@ def init_db(conn: sqlite3.Connection | None = None) -> None:
     if "reviewed" not in pcols:
         conn.execute("ALTER TABLE persons "
                      "ADD COLUMN reviewed INTEGER NOT NULL DEFAULT 0")
+    # 灰度判定新增了裁剪比例约束, photo_metrics 因此多一列。新库由 SCHEMA 直接
+    # 建出完整列, 已存在的库在此补齐, 保持 init_db 的幂等性: 该表此前为空,
+    # 补列不涉及数据回填。
+    mcols = [r["name"] for r in conn.execute("PRAGMA table_info(photo_metrics)")]
+    if "clipped_ratio" not in mcols:
+        conn.execute("ALTER TABLE photo_metrics ADD COLUMN clipped_ratio REAL")
     # 可迁移 id = 内容寻址 (blake2b 前24位), 换库/移动文件不失效
     # (同内容精确重复的行共用同一 uid, 属预期语义; 去重由 is_dup 机制负责)
     conn.execute("UPDATE photos SET image_uid = 'i' || substr(file_hash, 1, 24) "
                  "WHERE image_uid IS NULL AND file_hash IS NOT NULL")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_photos_uid ON photos(image_uid)")
+    # 灰度与彩色分流是 L0 统计最常见的筛选入口, 单列索引即可覆盖
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_metrics_gray "
+                 "ON photo_metrics(is_grayscale)")
     conn.commit()
     if own:
         conn.close()

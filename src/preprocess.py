@@ -16,6 +16,7 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 import config as cfg
 import db
+import metrics
 
 import cv2
 import imagehash
@@ -105,12 +106,16 @@ def process_one(conn, path: Path) -> str:
     thumb.save(str(thumb_path), "JPEG", quality=THUMB_JPEG_Q)
     qscore = quality_score(img)
 
+    # L0 确定性像素统计。输入是被解码并按 EXIF 转正后的原图, 与宽高字段同源;
+    # metrics_for 内部自行缩放, 不再读盘, 因此两个写库分支共用这一次计算结果。
+    mvals = metrics.metrics_for(img, path.name)
+
     if row is None:
         # 路径未登记过 -> 插入新行。
         # image_uid 在此一并写入，算式与 db.init_db 的回填语句完全一致。否则新行
         # 的 uid 为 NULL，要等下一次 init_db 才补齐，而工作台的 /image/<uid> 与
         # /api/move 都以 uid 为主键，两步之间这批照片无法预览也无法移动。
-        conn.execute(
+        cur = conn.execute(
             """INSERT INTO photos(path, filename, ext, file_hash, file_size, mtime,
                  width, height, phash, shot_time, gps_lat, gps_lon, camera,
                  orientation, quality_score, thumb_path, image_uid, processed_stage)
@@ -120,6 +125,7 @@ def process_one(conn, path: Path) -> str:
              st.st_size, st.st_mtime, w, h, phash,
              exif["shot_time"], exif["gps_lat"], exif["gps_lon"], exif["camera"],
              exif["orientation"], qscore, str(thumb_path), fhash))
+        metrics.write_metrics(conn, cur.lastrowid, mvals)
         return "ok"
 
     # 路径已登记但内容变了 -> 原地更新，绝不删行。
@@ -144,6 +150,9 @@ def process_one(conn, path: Path) -> str:
              w, h, phash, exif["shot_time"], exif["gps_lat"], exif["gps_lon"],
              exif["camera"], exif["orientation"], qscore, str(thumb_path),
              fhash, row["id"]))
+        # 指标行放在同一个 SAVEPOINT 内: 照片行刷新成功而指标写入失败时, 两者
+        # 一并回滚, 不会留下与当前内容不符的旧统计量。
+        metrics.write_metrics(conn, row["id"], mvals)
     except Exception:
         conn.execute("ROLLBACK TO content_change")
         conn.execute("RELEASE content_change")
