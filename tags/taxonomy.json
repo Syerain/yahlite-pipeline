@@ -1,5 +1,5 @@
 {
-  "version": "1",
+  "version": "2",
   "items": [
     {
       "key": "a photo of a sandy beach",
@@ -471,7 +471,7 @@
       "fallback_quantile": 0.1,
       "parent": null,
       "experimental": false,
-      "note": "与阶段 1 的确定性黑白判定重叠，可作两路交叉校验"
+      "note": "与阶段一的 is_grayscale 互补，覆盖全库灰度照片的 76%，但命中集合精度低，定位为候选生成与交叉校验，精确灰度判定应使用 photo_metrics.is_grayscale"
     },
     {
       "key": "a highly saturated photograph with vivid colors",
@@ -480,16 +480,8 @@
       "kind": "score",
       "fallback_quantile": 0.2,
       "parent": null,
-      "experimental": false
-    },
-    {
-      "key": "a desaturated photograph with muted colors",
-      "label": "低饱和",
-      "group": "风格",
-      "kind": "score",
-      "fallback_quantile": 0.2,
-      "parent": null,
-      "experimental": false
+      "experimental": true,
+      "note": "相对饱和度前 20% 基线的提升仅 1.57 倍，信号微弱，仅作候选生成，饱和度精确判定应使用 photo_metrics.sat_mean"
     },
     {
       "key": "a photograph with warm orange tones",
@@ -616,10 +608,10 @@
       "label": "负片",
       "group": "风格",
       "kind": "boolean",
-      "fallback_quantile": null,
+      "fallback_quantile": 0.02,
       "parent": null,
-      "experimental": false,
-      "note": "个人库内几乎不应出现，分数分布将退化，需先确认是否存在再定兜底与阈值"
+      "experimental": true,
+      "note": "该词条在本库几乎不应出现，且分离度不足以支撑两峰切分，故给出 0.02 的兜底分位使标定得以完成，命中集合仅作候选，须人工核对后再用于筛选。"
     },
     {
       "key": "a light subject on a white background",

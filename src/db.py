@@ -80,11 +80,51 @@ CREATE TABLE IF NOT EXISTS photo_metrics (
     computed_at   TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- L1 零样本语义标签的两张表。tags 是 tags/taxonomy.json 在库内的投影, 由
+-- tagging.py sync 维护; photo_tags 存每张照片对每个标签的余弦分数与命中位。
+-- 列名用 grp 而非 group: group 是 SQL 的保留字, 写成 tags.group 时每一处拼接
+-- SQL 的地方都得加引号, 漏一处就是语法错误, 因此入库时改名。threshold 与
+-- stats_json 是 calibrate 的产物, sync 不得覆盖; parent_key 存父条目的 key
+-- 而非 id, 因为词表以 key 为稳定标识, 重建库后 id 会变。
+CREATE TABLE IF NOT EXISTS tags (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    key                TEXT    NOT NULL UNIQUE,
+    label              TEXT    NOT NULL,
+    grp                TEXT    NOT NULL,
+    kind               TEXT    NOT NULL,
+    parent_key         TEXT,
+    experimental       INTEGER NOT NULL DEFAULT 0,
+    fallback_quantile  REAL,
+    threshold          REAL,
+    stats_json         TEXT,
+    version            TEXT    NOT NULL,
+    updated_at         TEXT
+);
+
+-- photo_tags 的主键 (photo_id, tag_id) 同时承担唯一约束与两列索引: 按照片取
+-- 标签走主键前缀, 按标签取照片则另建索引。hit 与 score 分开存, 因为同一份分数
+-- 会在词表调整后重新标定, 重算分数与重定阈值是两件独立的事。manual 为人工复核
+-- 预留, 取 1 时 calibrate 不覆盖其 hit; 按路线图第六节的决策, 允许但不强制。
+CREATE TABLE IF NOT EXISTS photo_tags (
+    photo_id  INTEGER NOT NULL REFERENCES photos(id) ON DELETE CASCADE,
+    tag_id    INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+    score     REAL    NOT NULL,
+    hit       INTEGER NOT NULL DEFAULT 0,
+    manual    INTEGER NOT NULL DEFAULT 0,
+    version   TEXT,
+    PRIMARY KEY (photo_id, tag_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_photos_stage  ON photos(processed_stage);
 CREATE INDEX IF NOT EXISTS idx_photos_phash  ON photos(phash);
 CREATE INDEX IF NOT EXISTS idx_photos_fhash  ON photos(file_hash);
 CREATE INDEX IF NOT EXISTS idx_faces_photo   ON faces(photo_id);
 CREATE INDEX IF NOT EXISTS idx_faces_cluster ON faces(cluster_id);
+
+-- 阶段 3 的主查询是 "某标签命中了哪些照片", (tag_id, hit) 覆盖它; 分组索引覆盖
+-- 按分组罗列标签的展示分支。
+CREATE INDEX IF NOT EXISTS idx_photo_tags_hit ON photo_tags(tag_id, hit);
+CREATE INDEX IF NOT EXISTS idx_tags_grp ON tags(grp);
 """
 
 # 历史遗留的死列: 建表时预留, 但全仓库从无写入者与读取者。init_db 会把它们从
