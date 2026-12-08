@@ -63,6 +63,12 @@ SigLIP2 场景向量：
 - `verify_face.py`：冒烟测试。对 `input/` 全部图片或指定图片跑一次检测，打印活跃 provider、耗时、人脸尺寸与向量范数；GPU 未启用或未检出人脸时返回非零。
 - `webui.py`：传输层。命令行入口、静态资源服务与 SPA 回退、请求解析与分发，不含任何业务逻辑，也不内嵌 HTML、CSS 或 JavaScript。
 - `webapi.py`：领域层。全部端点处理函数与 `dispatch()` 路由表，纯逻辑，不含 HTTP 对象，可被测试直接调用。
+- `metrics.py`：L0 确定性像素统计。十七项统计量的纯函数、`photo_metrics` 写入与历史回填，全部脱离数据库也可调用。
+- `maintenance.py`：运维命令。损坏记录清单、孤儿缩略图清理、真值候选表导出、库体检。
+
+词表目录 `tags`：
+
+- `taxonomy.json`：标签词表，顶层含 `version` 与 `items`。每条含英文提示词、中文显示名、分组、数据类型、兜底分位、父子关系与实验标记。英文提示词与中文显示名分离，是为了绕开 SigLIP2 文本编码器对中文支持程度未经实证这一问题。
 
 前端工程 `frontend`（Vue 3 加 Vite 加 TypeScript）：
 
@@ -185,6 +191,18 @@ npm run dev          # 开发期热更新，代理 /api、/thumbs、/image 到 1
 
 后端只认 `frontend/dist`。若该目录不存在，`python webui.py` 仍可启动，但访问根路径会返回一段提示构建命令的纯文本。
 
+`metrics.py`：
+
+- `python metrics.py`：为尚无指标行的照片回填像素统计，优先读缩略图，读不到再读原图。支持 `--limit N` 与 `--dry-run`。重复执行只处理仍缺失的行，因此可随时补跑。
+- `python metrics.py --dry-run`：只统计待回填数量，不写库。
+
+`maintenance.py`：
+
+- `python maintenance.py db-stats`：库体检。打印三表行数、阶段分布、指标覆盖率、已命名与已核查组数，并做缩略图一致性检查，输出 `thumb_path` 非空行数、去重后引用数、缺失数与孤儿数。只读。
+- `python maintenance.py report-errors`：列出 `processed_stage=0` 的损坏记录与源文件是否存在。只读。
+- `python maintenance.py prune-thumbs [--apply]`：找出未被任何 `thumb_path` 引用的孤儿缩略图。默认只打印数量与体积，加 `--apply` 才删除，删除前把清单写入 `logs/prune-thumbs-<时间戳>.txt`。孤儿数等于目录文件数减去去重后的 `thumb_path` 非空路径数，不能用照片总数相减，因为照片总数含空 `thumb_path` 的行与共用缩略图的重复行。
+- `python maintenance.py export-gt [--out PATH] [--per-person N] [--noise N]`：导出真值候选表，列与 `--eval` 期望的格式一致。`gt_person` 预填机器分组名，噪声样本用唯一标识 `noise_001` 起编号且每张照片至多一条。该文件是候选表，须人工改正后才可用于评测，直接用预填值评测属循环验证。
+
 运行单元测试（标准库 unittest，不需要 pytest）：
 
 ```
@@ -212,6 +230,8 @@ python -m unittest discover -s tests -v
 - `faces.cluster_id`：人脸级归属，聚类脚本与 `--claim` 写这一列，工作台的新建组、拆分、接受子组、删组也会改它。
 
 工作台展示照片时用 `COALESCE(p.person_id, 多数人脸簇)` 计算有效组号，即人工归属优先，没有人工归属时回退到该照片内出现次数最多的人脸簇。因此人工移动过的照片与聚类结果可以并存，但也意味着同一张照片的两个字段可能指向不同的组。
+
+`photo_metrics`：一张照片一行，主键与外键都是 `photo_id`，删除照片时级联清理。存十七项确定性像素统计，包括饱和度与明度的均值标准差、亮度均值标准差、曝光健康度、灰度比例与裁剪比例、色相圆均值与集中度、暖色比例、色温代理、主色集中度、长宽比，以及灰度与截图两个布尔判定。统计量单独成表而非并入 `photos`，因为主表刚由 34 列精简至 28 列，十七个统计量混进去会让主表既不合适整行扫描也不合适逐列筛选。灰度判定要求灰度比例不低于 0.98 且裁剪比例不高于 0.30，后者用于排除过曝欠曝导致饱和度塌陷的彩色照片。截图判定只依据文件名，因为本库照片多为转存或重编码所得，尺寸已被改写。
 
 ## 8. 关键阈值
 
