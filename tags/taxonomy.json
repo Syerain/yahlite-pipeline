@@ -1,0 +1,884 @@
+{
+  "version": "1",
+  "items": [
+    {
+      "key": "a photo of a sandy beach",
+      "label": "海滩",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.18,
+      "parent": "a photo of calm water reflecting the surroundings",
+      "experimental": false,
+      "note": "需可见沙滩或海岸线，泳池边与湖边不计入"
+    },
+    {
+      "key": "a photo of snow covered mountains",
+      "label": "雪山",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.12,
+      "parent": "a photo of a mountain landscape",
+      "experimental": false
+    },
+    {
+      "key": "a photo of a city skyline at night with lights",
+      "label": "城市夜景",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.15,
+      "parent": null,
+      "experimental": false,
+      "note": "要求成片灯光与建筑轮廓，单盏路灯不计入"
+    },
+    {
+      "key": "a photo taken indoors in a room",
+      "label": "室内",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.28,
+      "parent": null,
+      "experimental": false,
+      "note": "跨度最大的场景类，几乎与全部室内主体标签共现"
+    },
+    {
+      "key": "a photo of a street with buildings on both sides",
+      "label": "街道",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.18,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a photo of a dense forest with tall trees",
+      "label": "森林",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.12,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a photo of the sky with clouds",
+      "label": "天空",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.3,
+      "parent": null,
+      "experimental": false,
+      "note": "命中率最高的词条之一，兜底比例取高位以贴近先验"
+    },
+    {
+      "key": "a photo of a desert with sand dunes",
+      "label": "沙漠",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.05,
+      "parent": null,
+      "experimental": false,
+      "note": "库内样本预计极少，兜底比例仅作上限"
+    },
+    {
+      "key": "a photo of a mountain landscape",
+      "label": "山景",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.15,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a photo of a sunset or sunrise over the horizon",
+      "label": "日出日落",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.12,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a photo of a night sky full of stars",
+      "label": "星空",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.08,
+      "parent": "a photo of the sky with clouds",
+      "experimental": false,
+      "note": "与城市夜景区分度有限，暗场城市照片易被误命中"
+    },
+    {
+      "key": "a photo of a park or garden with plants",
+      "label": "公园",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.15,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a photo of calm water reflecting the surroundings",
+      "label": "水面",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.15,
+      "parent": null,
+      "experimental": false,
+      "note": "泛指水体质感，作为海滩与船只的上位条"
+    },
+    {
+      "key": "a close-up portrait of a person's face",
+      "label": "人像",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.2,
+      "parent": null,
+      "experimental": false,
+      "note": "人脸检测已有独立通道，此条仅作语义补充"
+    },
+    {
+      "key": "a group of people posing together",
+      "label": "群像",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.15,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a photo of a pet cat or dog",
+      "label": "宠物",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.15,
+      "parent": "a photo of a wild animal in nature",
+      "experimental": false
+    },
+    {
+      "key": "a photo of a wild animal in nature",
+      "label": "动物",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.12,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a photo of food served on a plate",
+      "label": "食物",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.18,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a photo of a drink in a cup or glass",
+      "label": "饮品",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.15,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a photo of a tall building or skyscraper",
+      "label": "建筑",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.15,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a photo of a car on the road",
+      "label": "车辆",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.18,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a photo of a screen showing text",
+      "label": "屏幕文字",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.12,
+      "parent": null,
+      "experimental": false,
+      "note": "与文档词条的分界在载体，屏幕显示归此条，纸张归文档；截图判定已由阶段 1 承担，此处只描述画面内容"
+    },
+    {
+      "key": "a photo of a paper document or receipt",
+      "label": "文档",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.1,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a photo of a green plant indoors",
+      "label": "植物",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.18,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a photo of blooming flowers",
+      "label": "花卉",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.15,
+      "parent": "a photo of a green plant indoors",
+      "experimental": false
+    },
+    {
+      "key": "a photo of a stack of books",
+      "label": "书籍",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.08,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a photo of furniture in a living room",
+      "label": "家具",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.12,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a photo of clothes laid out flat",
+      "label": "衣物",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.08,
+      "parent": null,
+      "experimental": false,
+      "note": "限定平铺摆拍，穿着状态下的衣物不计入"
+    },
+    {
+      "key": "a photo of a person's hands",
+      "label": "手部",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.1,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a photo of a child playing",
+      "label": "儿童",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.12,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a photo of an elderly person",
+      "label": "老人",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.08,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a selfie taken with a phone",
+      "label": "自拍",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.1,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a photo of a stage performance with lights",
+      "label": "演出",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.06,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a photo of fireworks in the night sky",
+      "label": "烟花",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.05,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a photo of an airplane in the sky",
+      "label": "飞机",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.06,
+      "parent": "a photo of the sky with clouds",
+      "experimental": false
+    },
+    {
+      "key": "a photo of a boat on the water",
+      "label": "船只",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.08,
+      "parent": "a photo of calm water reflecting the surroundings",
+      "experimental": false
+    },
+    {
+      "key": "a photo of a bridge crossing a river or road",
+      "label": "桥梁",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.08,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a photo of a neon sign glowing at night",
+      "label": "霓虹招牌",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.06,
+      "parent": "a photo of a street with buildings on both sides",
+      "experimental": false
+    },
+    {
+      "key": "a photo of a product on a plain background",
+      "label": "商品",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.08,
+      "parent": null,
+      "experimental": false,
+      "note": "需素色背景与单一主体，生活场景中的物品不计入"
+    },
+    {
+      "key": "a photo of a chart or diagram",
+      "label": "图表",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.06,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a photo of handwritten notes",
+      "label": "手写笔记",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.06,
+      "parent": "a photo of a paper document or receipt",
+      "experimental": false
+    },
+    {
+      "key": "a photo of people playing a sport",
+      "label": "运动",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.1,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a photo of a party with many people",
+      "label": "聚会",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.1,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a photo of tourists sightseeing",
+      "label": "旅行",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.1,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a photo of people working at a desk",
+      "label": "工作",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.12,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a photo of people eating at a table",
+      "label": "用餐",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.12,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a photo of a wedding ceremony",
+      "label": "婚礼",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.05,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a photo of an office interior",
+      "label": "办公室",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.1,
+      "parent": "a photo taken indoors in a room",
+      "experimental": false
+    },
+    {
+      "key": "a photo of a kitchen",
+      "label": "厨房",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.1,
+      "parent": "a photo taken indoors in a room",
+      "experimental": false
+    },
+    {
+      "key": "a photo of a train station platform",
+      "label": "车站",
+      "group": "内容",
+      "kind": "boolean",
+      "fallback_quantile": 0.06,
+      "parent": null,
+      "experimental": false,
+      "note": "站台常为半室外，不纳入室内的上位关系"
+    },
+    {
+      "key": "a black and white photograph",
+      "label": "黑白",
+      "group": "风格",
+      "kind": "boolean",
+      "fallback_quantile": 0.1,
+      "parent": null,
+      "experimental": false,
+      "note": "与阶段 1 的确定性黑白判定重叠，可作两路交叉校验"
+    },
+    {
+      "key": "a highly saturated photograph with vivid colors",
+      "label": "高饱和",
+      "group": "风格",
+      "kind": "score",
+      "fallback_quantile": 0.2,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a desaturated photograph with muted colors",
+      "label": "低饱和",
+      "group": "风格",
+      "kind": "score",
+      "fallback_quantile": 0.2,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a photograph with warm orange tones",
+      "label": "暖色调",
+      "group": "风格",
+      "kind": "score",
+      "fallback_quantile": 0.2,
+      "parent": null,
+      "experimental": false,
+      "note": "与阶段 1 色温统计相关，可用于相互校准"
+    },
+    {
+      "key": "a photograph with cool blue tones",
+      "label": "冷色调",
+      "group": "风格",
+      "kind": "score",
+      "fallback_quantile": 0.2,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a backlit photograph with strong light behind the subject",
+      "label": "逆光",
+      "group": "风格",
+      "kind": "boolean",
+      "fallback_quantile": 0.1,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a silhouette against a bright background",
+      "label": "剪影",
+      "group": "风格",
+      "kind": "boolean",
+      "fallback_quantile": 0.08,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a minimalist photograph with few elements",
+      "label": "极简",
+      "group": "风格",
+      "kind": "score",
+      "fallback_quantile": 0.15,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a busy photograph filled with many details",
+      "label": "繁复",
+      "group": "风格",
+      "kind": "score",
+      "fallback_quantile": 0.15,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a photograph with a visible film grain texture",
+      "label": "胶片感",
+      "group": "风格",
+      "kind": "boolean",
+      "fallback_quantile": 0.08,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a long exposure night photograph with light trails",
+      "label": "夜景长曝",
+      "group": "风格",
+      "kind": "boolean",
+      "fallback_quantile": 0.05,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a duotone photograph with two dominant colors",
+      "label": "双色调",
+      "group": "风格",
+      "kind": "boolean",
+      "fallback_quantile": 0.06,
+      "parent": null,
+      "experimental": false,
+      "note": "AVA 将黑白并入该类，本表按中文习惯拆为两条，故两者不设父子"
+    },
+    {
+      "key": "a high dynamic range photograph with detail in shadows and highlights",
+      "label": "高动态范围",
+      "group": "风格",
+      "kind": "boolean",
+      "fallback_quantile": 0.08,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a macro photograph of a very small subject",
+      "label": "微距",
+      "group": "风格",
+      "kind": "boolean",
+      "fallback_quantile": 0.08,
+      "parent": "a close-up photograph that fills the frame with the subject",
+      "experimental": false,
+      "note": "跨组从属，微距在画面尺度上是特写的极端情形"
+    },
+    {
+      "key": "a photograph with motion blur",
+      "label": "动态模糊",
+      "group": "风格",
+      "kind": "boolean",
+      "fallback_quantile": 0.08,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a photograph with soft focus and low sharpness",
+      "label": "柔焦",
+      "group": "风格",
+      "kind": "score",
+      "fallback_quantile": 0.12,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a negative image with inverted colors",
+      "label": "负片",
+      "group": "风格",
+      "kind": "boolean",
+      "fallback_quantile": null,
+      "parent": null,
+      "experimental": false,
+      "note": "个人库内几乎不应出现，分数分布将退化，需先确认是否存在再定兜底与阈值"
+    },
+    {
+      "key": "a light subject on a white background",
+      "label": "白底亮调",
+      "group": "风格",
+      "kind": "boolean",
+      "fallback_quantile": 0.1,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a close-up photograph that fills the frame with the subject",
+      "label": "特写",
+      "group": "构图",
+      "kind": "score",
+      "fallback_quantile": 0.2,
+      "parent": "a close-up portrait of a person's face",
+      "experimental": false
+    },
+    {
+      "key": "a full body photograph of a standing person",
+      "label": "全身",
+      "group": "构图",
+      "kind": "score",
+      "fallback_quantile": 0.08,
+      "parent": "a close-up portrait of a person's face",
+      "experimental": true,
+      "note": "仅对含人照片有意义，其他内容会给出噪声分数；兜底比例已下调"
+    },
+    {
+      "key": "a wide shot of a distant scene",
+      "label": "远景",
+      "group": "构图",
+      "kind": "score",
+      "fallback_quantile": 0.2,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a photograph taken from above looking down",
+      "label": "俯拍",
+      "group": "构图",
+      "kind": "score",
+      "fallback_quantile": 0.12,
+      "parent": null,
+      "experimental": false,
+      "note": "表内无统一的构图上位条，机位三条暂置 null，抑制关系留待层级化后再定"
+    },
+    {
+      "key": "a photograph taken from below looking up",
+      "label": "仰拍",
+      "group": "构图",
+      "kind": "score",
+      "fallback_quantile": 0.1,
+      "parent": null,
+      "experimental": false,
+      "note": "表内无统一的构图上位条，机位三条暂置 null"
+    },
+    {
+      "key": "a photograph taken at eye level",
+      "label": "平视",
+      "group": "构图",
+      "kind": "score",
+      "fallback_quantile": 0.25,
+      "parent": null,
+      "experimental": false,
+      "note": "最常见的机位；表内无统一的构图上位条，故置 null"
+    },
+    {
+      "key": "a symmetrical composition",
+      "label": "对称构图",
+      "group": "构图",
+      "kind": "boolean",
+      "fallback_quantile": 0.1,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a centered composition with the subject in the middle",
+      "label": "中心构图",
+      "group": "构图",
+      "kind": "boolean",
+      "fallback_quantile": 0.2,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a photograph with a large area of empty negative space",
+      "label": "留白",
+      "group": "构图",
+      "kind": "score",
+      "fallback_quantile": 0.15,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a photograph with shallow depth of field and a blurred background",
+      "label": "浅景深",
+      "group": "构图",
+      "kind": "score",
+      "fallback_quantile": 0.18,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a photograph following the rule of thirds",
+      "label": "三分法",
+      "group": "构图",
+      "kind": "score",
+      "fallback_quantile": 0.15,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a photograph with a strong vanishing point",
+      "label": "消失点",
+      "group": "构图",
+      "kind": "score",
+      "fallback_quantile": 0.08,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a photograph with leading lines toward the subject",
+      "label": "引导线",
+      "group": "构图",
+      "kind": "score",
+      "fallback_quantile": 0.1,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a photograph with clear foreground and background layers",
+      "label": "层次",
+      "group": "构图",
+      "kind": "score",
+      "fallback_quantile": 0.15,
+      "parent": null,
+      "experimental": false
+    },
+    {
+      "key": "a warm and cozy scene",
+      "label": "温馨",
+      "group": "主观",
+      "kind": "score",
+      "fallback_quantile": 0.18,
+      "parent": null,
+      "experimental": false,
+      "note": "主观组可靠性最低，仅作粗排参考，不宜作为硬筛选条件"
+    },
+    {
+      "key": "a lonely and solitary scene",
+      "label": "孤独",
+      "group": "主观",
+      "kind": "score",
+      "fallback_quantile": 0.08,
+      "parent": null,
+      "experimental": false,
+      "note": "仅供参考；兜底比例已下调，预期两成分结构不明显"
+    },
+    {
+      "key": "a lively and crowded scene",
+      "label": "热闹",
+      "group": "主观",
+      "kind": "score",
+      "fallback_quantile": 0.15,
+      "parent": null,
+      "experimental": false,
+      "note": "与内容组的聚会高度相关，存在双重计数，仅供参考"
+    },
+    {
+      "key": "a quiet and peaceful scene",
+      "label": "宁静",
+      "group": "主观",
+      "kind": "score",
+      "fallback_quantile": 0.18,
+      "parent": null,
+      "experimental": false,
+      "note": "仅供参考，与安宁类同义词的边界不清"
+    },
+    {
+      "key": "a solemn and serious scene",
+      "label": "肃穆",
+      "group": "主观",
+      "kind": "score",
+      "fallback_quantile": 0.06,
+      "parent": null,
+      "experimental": true,
+      "note": "英文表述与中文名的对应弱，预期无清晰两成分，兜底比例已下调至下限区间"
+    },
+    {
+      "key": "a dynamic and energetic scene",
+      "label": "活力",
+      "group": "主观",
+      "kind": "score",
+      "fallback_quantile": 0.15,
+      "parent": null,
+      "experimental": false,
+      "note": "仅供参考，与运动类内容标签相关"
+    },
+    {
+      "key": "a nostalgic old photograph with faded colors",
+      "label": "怀旧",
+      "group": "主观",
+      "kind": "score",
+      "fallback_quantile": 0.08,
+      "parent": null,
+      "experimental": true,
+      "note": "提示词混入了色彩线索，可能与风格组低饱和混淆，兜底比例已下调"
+    },
+    {
+      "key": "an oppressive and gloomy scene",
+      "label": "压抑",
+      "group": "主观",
+      "kind": "score",
+      "fallback_quantile": 0.07,
+      "parent": null,
+      "experimental": false,
+      "note": "易与低亮度风格特征混淆，兜底比例已下调"
+    },
+    {
+      "key": "a romantic scene",
+      "label": "浪漫",
+      "group": "主观",
+      "kind": "score",
+      "fallback_quantile": 0.06,
+      "parent": null,
+      "experimental": true,
+      "note": "缺少可验证的画面判据，预期无清晰两成分，兜底比例已下调至下限区间"
+    },
+    {
+      "key": "a joyful and happy scene",
+      "label": "欢快",
+      "group": "主观",
+      "kind": "score",
+      "fallback_quantile": 0.15,
+      "parent": null,
+      "experimental": false,
+      "note": "仅供参考，主要依赖人物表情与色彩亮度"
+    },
+    {
+      "key": "a melancholic and sad scene",
+      "label": "忧郁",
+      "group": "主观",
+      "kind": "score",
+      "fallback_quantile": 0.06,
+      "parent": null,
+      "experimental": false,
+      "note": "与压抑在语义上部分重叠，兜底比例已下调"
+    },
+    {
+      "key": "a mysterious and dark scene",
+      "label": "神秘",
+      "group": "主观",
+      "kind": "score",
+      "fallback_quantile": 0.06,
+      "parent": null,
+      "experimental": true,
+      "note": "与暗光风格特征相关，预期无清晰两成分，兜底比例已下调至下限区间"
+    }
+  ]
+}
