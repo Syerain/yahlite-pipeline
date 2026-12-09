@@ -3,7 +3,7 @@ import { computed } from 'vue'
 import { thumbUrl } from '../api/client'
 import type { Photo } from '../api/types'
 
-const props = defineProps<{ photo: Photo; selected: boolean }>()
+const props = defineProps<{ photo: Photo; selected: boolean; tagScore?: number }>()
 
 const emit = defineEmits<{
   (e: 'select', event: MouseEvent): void
@@ -12,6 +12,19 @@ const emit = defineEmits<{
 
 const scoreText = computed(() =>
   props.photo.score === null ? '分 -' : `分 ${props.photo.score.toFixed(2)}`,
+)
+
+const topTags = computed(() => {
+  // 旧后端可能没有该字段，按空数组处理，此时整行不渲染、不占位
+  const items = props.photo.top_tags ?? []
+  return items
+    .map((item) => item.label)
+    .filter((label) => label !== '')
+    .slice(0, 3)
+})
+
+const tagScoreText = computed(() =>
+  typeof props.tagScore === 'number' ? props.tagScore.toFixed(3) : '',
 )
 </script>
 
@@ -40,7 +53,14 @@ const scoreText = computed(() =>
     </div>
     <div class="photo-meta">
       <span class="photo-name">{{ photo.file }}</span>
-      <span class="photo-figures mono">{{ photo.faces }} 脸 · {{ scoreText }}</span>
+      <!-- 标签模式下 photo.score 已是标签分，避免同一数值出现两次 -->
+      <span class="photo-figures mono">
+        {{ tagScoreText ? `${photo.faces} 脸` : `${photo.faces} 脸 · ${scoreText}` }}
+      </span>
+      <span v-if="tagScoreText" class="photo-tag-score mono">标签分 {{ tagScoreText }}</span>
+      <span v-if="topTags.length" class="photo-tags" :title="topTags.join('、')">
+        {{ topTags.join(' · ') }}
+      </span>
     </div>
   </article>
 </template>
@@ -120,5 +140,22 @@ const scoreText = computed(() =>
   color: var(--color-text-muted);
   font-size: var(--font-size);
   line-height: var(--line-height);
+}
+
+/* 选中标签上的分数，是标签模式与池模式的区别所在，故用强调色 */
+.photo-tag-score {
+  color: var(--color-accent-text);
+  font-size: var(--font-size);
+  line-height: var(--line-height);
+}
+
+/* 标签摘要行比正文小一号，超出宽度省略，卡片实际可用宽度约 104px */
+.photo-tags {
+  overflow: hidden;
+  color: var(--color-text-muted);
+  font-size: calc(var(--font-size) - 1px);
+  line-height: var(--line-height);
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 </style>

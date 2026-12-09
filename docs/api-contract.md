@@ -22,8 +22,14 @@ type Photo = {
   score: number | null;   // 零样本人像分 person_score，可为 null
   w: number | null;   // 宽度
   h: number | null;   // 高度
+  top_tags: { label: string; score: number }[];   // 至多 3 条，按 score 降序
 }
 ```
+
+`top_tags` 的口径（由服务端计算，前端不得自行推导或重排序）：
+- 只含命中标记为真的标签，已排除 `experimental` 标记为真的词条。
+- 若某标签的父标签也在结果中，则子标签被抑制，避免同义堆叠。
+- 按该照片在该标签上的原始分数降序取前 3 条。分数只在同一标签内部可比，跨标签不可比。
 
 ### Group
 
@@ -94,6 +100,57 @@ type Stats = {
 ```
 
 `groups` 仅含 `reviewed = 1` 的组，`members` 为该组已归入的照片数。
+
+### GET /api/tags
+
+返回标签词表与各标签的命中、计分统计。
+
+```ts
+{
+  tags: {
+    id: number;
+    label: string;
+    grp: string;          // 取值 内容、风格、构图、主观
+    kind: string;         // boolean 或 score
+    experimental: boolean;
+    parent_key: string | null;
+    hits: number;         // hit = 1 的行数
+    total: number;        // 有该标签分数的照片数
+  }[];
+  stats: { tags: number; photos: number; tagged: number };
+}
+```
+
+口径（前端不得自行推导）：
+- `hits` 是命中数，`total` 是有分数的照片数，两者不同。因标定采用分位兜底，命中率等于词表的先验设计值，不表示标注精度。
+- `stats.tagged` 为至少有一条命中的照片数。
+- 排序为标签 `id` 升序。
+- 本接口只读。
+
+### GET /api/tag_photos
+
+按单个标签分页返回该标签命中的照片。
+
+查询参数：
+- `tag`：必填，标签 `id` 的十进制字符串。缺失或非法返回 400。
+- `page`：从 0 开始的分页序号。每页固定 80 张。
+
+```ts
+{
+  photos: (Photo & { score: number })[];
+  total: number;
+  page: number;
+  tag: { id: number; label: string };
+}
+```
+
+口径（前端不得自行推导）：
+- 只返回该标签 `hit = 1` 的照片，`total` 为命中数。
+- 排序为该照片在该标签上的原始分数降序，因此结果从最典型的开始。这样即使某标签的先验命中率偏高，靠前的结果仍是该标签下最像的照片。
+- `score` 是该照片在该标签上的余弦相似度，不是跨标签可比的分数。
+- 不存在的 `tag` 返回 404。
+- 本阶段只支持单标签筛选，多标签组合检索不在范围内。
+- 本接口只读。
 
 ### GET /api/rand_name
 

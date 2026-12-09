@@ -11,6 +11,8 @@ import type {
   SplitResponse,
   StateResponse,
   SubdivideResponse,
+  TagPhotosResponse,
+  TagsResponse,
   TriageSuggestResponse,
 } from './types'
 
@@ -77,6 +79,16 @@ export function fetchState(): Promise<StateResponse> {
 export function fetchPhotos(pool: Pool, page: number): Promise<PhotosResponse> {
   const query = new URLSearchParams({ pool: String(pool), page: String(page) })
   return request<PhotosResponse>(`/api/photos?${query.toString()}`)
+}
+
+export function fetchTags(): Promise<TagsResponse> {
+  return request<TagsResponse>('/api/tags')
+}
+
+// 标签筛选结果每页同样 80 张，已由后端按 score 降序
+export function fetchTagPhotos(tag: number, page: number): Promise<TagPhotosResponse> {
+  const query = new URLSearchParams({ tag: String(tag), page: String(page) })
+  return request<TagPhotosResponse>(`/api/tag_photos?${query.toString()}`)
 }
 
 export function movePhotos(uids: string[], target: MoveTarget): Promise<MoveResponse> {

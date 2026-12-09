@@ -7,7 +7,8 @@
   - 每请求的连接生命周期由调用方负责, 本模块不持有模块级连接。
 
 字段名、类型与语义的唯一依据是 docs/api-contract.md (重构期间冻结)。
-读接口 (load_meta / photos_page / _verified_groups_full) 一律无副作用;
+读接口 (load_meta / photos_page / tags_index / tag_photos /
+_verified_groups_full) 一律无副作用;
 组编码的分配只发生在写入路径与维护命令 ensure_group_codes。
 """
 from __future__ import annotations
@@ -24,6 +25,8 @@ from sklearn.cluster import DBSCAN
 
 SOLO_GID = -2                    # 特殊组别"独立组"的保留 id (photos.person_id)
 IMAGE_MAX_BYTES = 64 * 1024 * 1024   # 原图单次读取上限 (64 MB), 超出由传输层回 413
+PAGE_SIZE = 80                   # 列表接口每页照片数 (docs/api-contract.md)
+TOP_TAGS_LIMIT = 3               # Photo.top_tags 至多返回的标签条数
 
 
 def rand_group_name(conn) -> str:
@@ -151,25 +154,138 @@ def load_meta(conn) -> dict:
     return {"groups": persons, "stats": stats}
 
 
+def _photo_dict(r) -> dict:
+    """把 _PHOTO_INNER 的一行组装为 Photo 对象 (docs/api-contract.md)。
+
+    字段名与顺序以契约为准。本函数是 photos_page 与 tag_photos 唯一的字段
+    映射入口: 两个端点的 Photo 必须逐字段同构, 因此不得各自复制一份字典。
+    top_tags 由调用方在批量查询后追加, 不在本函数内取数。
+    """
+    return {"uid": r["image_uid"] or "t" + str(r["id"]),
+            "file": r["filename"],
+            "thumb": Path(r["thumb_path"]).name if r["thumb_path"] else "",
+            "faces": r["n_faces"], "score": r["person_score"],
+            "w": r["width"], "h": r["height"]}
+
+
+def _top_tags_map(conn, photo_ids) -> dict:
+    """批量计算每张照片的 top_tags, 返回 {photo_id: [{label, score}, ...]}。
+
+    取数只发一条 IN 查询, 命中行的分组、父标签抑制与截断均在 Python 侧完成,
+    故一页照片无论如何张数都不会产生 N+1 次查询。候选集合的定义是
+    photo_tags.hit = 1 且 tags.experimental = 0 的标签。父标签抑制按 key 判定:
+    若某标签的 parent_key 与同一照片的另一候选标签的 key 相同, 说明父子在该
+    照片上同时命中, 此时丢弃子标签, 只保留更抽象的父标签。结果按原始分数降序
+    截取前 TOP_TAGS_LIMIT 条, 同分时按标签 id 升序以保证输出稳定; score 保留
+    4 位小数。
+    """
+    if not photo_ids:
+        return {}
+    ph = ",".join("?" * len(photo_ids))
+    rows = conn.execute(
+        f"""SELECT pt.photo_id, t.id, t.key, t.label, t.parent_key, pt.score
+            FROM photo_tags pt JOIN tags t ON t.id = pt.tag_id
+            WHERE pt.photo_id IN ({ph}) AND pt.hit = 1 AND t.experimental = 0
+            ORDER BY pt.photo_id, pt.score DESC, t.id""",
+        list(photo_ids)).fetchall()
+    grouped: dict = defaultdict(list)
+    for r in rows:
+        grouped[r["photo_id"]].append(r)
+    out = {}
+    for pid, items in grouped.items():
+        keys = {r["key"] for r in items}
+        kept = [r for r in items
+                if not r["parent_key"] or r["parent_key"] not in keys]
+        kept.sort(key=lambda r: (-r["score"], r["id"]))
+        out[pid] = [{"label": r["label"], "score": round(r["score"], 4)}
+                    for r in kept[:TOP_TAGS_LIMIT]]
+    return out
+
+
 def photos_page(conn, pool: str, page: int) -> dict:
-    """按池分页返回照片明细 (每页 80 张, 响应 ~25KB)。"""
-    size = 80
-    inner = _PHOTO_INNER
+    """按池分页返回照片明细 (每页 PAGE_SIZE 张, 响应 ~25KB 量级)。
+
+    每张照片附 top_tags。照片行与标签各一条 SQL: 标签由 _top_tags_map 一次
+    批量取回后按 photo_id 分组, 查询次数与页内张数无关。
+    """
     where, args = _pool_where(pool)
     total = conn.execute(
-        f"SELECT COUNT(*) FROM ({inner}) WHERE {where}", args).fetchone()[0]
+        f"SELECT COUNT(*) FROM ({_PHOTO_INNER}) WHERE {where}", args).fetchone()[0]
     rows = conn.execute(
-        f"SELECT * FROM ({inner}) WHERE {where} ORDER BY id LIMIT ? OFFSET ?",
-        args + [size, page * size]).fetchall()
+        f"SELECT * FROM ({_PHOTO_INNER}) WHERE {where} "
+        "ORDER BY id LIMIT ? OFFSET ?",
+        args + [PAGE_SIZE, page * PAGE_SIZE]).fetchall()
+    top = _top_tags_map(conn, [r["id"] for r in rows])
     photos = []
     for r in rows:
-        photos.append({"uid": r["image_uid"] or "t" + str(r["id"]),
-                       "file": r["filename"],
-                       "thumb": Path(r["thumb_path"]).name
-                       if r["thumb_path"] else "",
-                       "faces": r["n_faces"], "score": r["person_score"],
-                       "w": r["width"], "h": r["height"]})
+        photo = _photo_dict(r)
+        photo["top_tags"] = top.get(r["id"], [])
+        photos.append(photo)
     return {"photos": photos, "total": total, "page": page}
+
+
+def tags_index(conn) -> dict:
+    """标签字典与命中统计 (GET /api/tags)。
+
+    标签清单由一条 LEFT JOIN 聚合查询取得: 即使某标签在 photo_tags 中没有任何
+    行, 也返回一行, total 为该标签在 photo_tags 中的行数, hits 为其中 hit = 1
+    的行数。stats.photos 取 photos 表总行数; stats.tagged 取至少有一条 hit = 1
+    的照片数, 同一照片命中多个标签只计一次。两个统计量与标签清单分开取数, 查询
+    条数为常数, 不随标签数增长。
+    """
+    rows = conn.execute(
+        """SELECT t.id, t.label, t.grp, t.kind, t.experimental, t.parent_key,
+                  COUNT(pt.photo_id) AS total,
+                  COALESCE(SUM(CASE WHEN pt.hit = 1 THEN 1 ELSE 0 END), 0) AS hits
+           FROM tags t LEFT JOIN photo_tags pt ON pt.tag_id = t.id
+           GROUP BY t.id
+           ORDER BY t.id""").fetchall()
+    tags = [{"id": r["id"], "label": r["label"], "grp": r["grp"],
+             "kind": r["kind"], "experimental": bool(r["experimental"]),
+             "parent_key": r["parent_key"], "hits": r["hits"],
+             "total": r["total"]} for r in rows]
+    stat = conn.execute(
+        """SELECT (SELECT COUNT(*) FROM photos) AS photos,
+                  (SELECT COUNT(DISTINCT photo_id) FROM photo_tags
+                    WHERE hit = 1) AS tagged""").fetchone()
+    return {"tags": tags,
+            "stats": {"tags": len(tags), "photos": stat["photos"],
+                      "tagged": stat["tagged"]}}
+
+
+def tag_photos(conn, tag_id: int, page: int) -> dict | None:
+    """按标签命中分页返回照片 (GET /api/tag_photos); 标签不存在时返回 None。
+
+    行集复用 _PHOTO_INNER 与 _photo_dict, 与 photos_page 的字段口径完全一致,
+    只在其上补一个 score: 本端点的 score 语义是 photo_tags.score (该标签对照片
+    的相关度), 覆盖 photos_page 中 person_score 的同名字段。排序按该分数降序,
+    同分时按 photo id 升序, 每页 PAGE_SIZE 张; total 为全库命中数, 不受分页
+    影响。top_tags 与 photos_page 同样由 _top_tags_map 批量取回。
+    """
+    tag = conn.execute("SELECT id, label FROM tags WHERE id = ?",
+                       (tag_id,)).fetchone()
+    if tag is None:
+        return None
+    total = conn.execute(
+        "SELECT COUNT(*) FROM photo_tags WHERE tag_id = ? AND hit = 1",
+        (tag_id,)).fetchone()[0]
+    rows = conn.execute(
+        f"""SELECT q.*, pt.score AS tag_score
+            FROM ({_PHOTO_INNER}) AS q
+            JOIN photo_tags pt ON pt.photo_id = q.id
+            WHERE pt.tag_id = ? AND pt.hit = 1
+            ORDER BY pt.score DESC, q.id
+            LIMIT ? OFFSET ?""",
+        (tag_id, PAGE_SIZE, page * PAGE_SIZE)).fetchall()
+    top = _top_tags_map(conn, [r["id"] for r in rows])
+    photos = []
+    for r in rows:
+        photo = _photo_dict(r)
+        photo["score"] = round(r["tag_score"], 4)
+        photo["top_tags"] = top.get(r["id"], [])
+        photos.append(photo)
+    return {"photos": photos, "total": total, "page": page,
+            "tag": {"id": tag["id"], "label": tag["label"]}}
 
 
 def _noise_faces(conn):
@@ -661,6 +777,31 @@ def _api_photos(conn, query, body):
     return 200, photos_page(conn, pool, page)
 
 
+def _api_tags(conn, query, body):
+    """GET /api/tags: 标签字典与命中统计 (只读)。"""
+    return 200, tags_index(conn)
+
+
+def _api_tag_photos(conn, query, body):
+    """GET /api/tag_photos: 按标签 id 与分页序号返回命中照片 (只读)。
+
+    tag 缺失、空白或不是十进制整数时回 400; 标签不存在时回 404。参数校验在
+    本层完成并随返回值给出状态码, 不依赖传输层捕获异常。
+    """
+    raw = _q(query, "tag")
+    if raw is None or str(raw).strip() == "":
+        return 400, {"error": "missing tag parameter"}
+    try:
+        tag_id = int(str(raw).strip())
+    except ValueError:
+        return 400, {"error": "tag parameter must be an integer"}
+    page = int(_q(query, "page", "0"))
+    payload = tag_photos(conn, tag_id, page)
+    if payload is None:
+        return 404, {"error": "tag not found"}
+    return 200, payload
+
+
 def _api_sort_state(conn, query, body):
     """GET /api/sort_state: 机械分拣工作台的只读快照。
 
@@ -730,6 +871,8 @@ def _api_new_group(conn, query, body):
 ROUTES = {
     ("GET", "/api/state"): _api_state,
     ("GET", "/api/photos"): _api_photos,
+    ("GET", "/api/tags"): _api_tags,
+    ("GET", "/api/tag_photos"): _api_tag_photos,
     ("GET", "/api/sort_state"): _api_sort_state,
     ("GET", "/api/rand_name"): _api_rand_name,
     ("POST", "/api/move"): _api_move,

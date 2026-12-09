@@ -1,5 +1,11 @@
 // 与 docs/api-contract.md 逐字段对应，字段名与可空性不得自行放宽
 
+// 卡片顶部的标签摘要，后端已排除实验性标签并做父标签抑制
+export type PhotoTag = {
+  label: string
+  score: number
+}
+
 export type Photo = {
   uid: string
   file: string
@@ -8,6 +14,8 @@ export type Photo = {
   score: number | null
   w: number | null
   h: number | null
+  // 至多 3 条；旧后端可能缺该字段，读取方按空数组兜底
+  top_tags: PhotoTag[]
 }
 
 export type Group = {
@@ -130,4 +138,37 @@ export type SubdivideResponse = {
 export type AcceptSubgroupsResponse = {
   ok: true
   created: SplitNewGroup[]
+}
+
+// 标签条目；tags 按 id 升序返回，grp 取值为 内容、风格、构图、主观
+export type Tag = {
+  id: number
+  label: string
+  grp: string
+  kind: string
+  experimental: boolean
+  parent_key: string | null
+  hits: number
+  total: number
+}
+
+export type TagsStats = {
+  tags: number
+  photos: number
+  tagged: number
+}
+
+export type TagsResponse = {
+  tags: Tag[]
+  stats: TagsStats
+}
+
+// 标签筛选结果：score 是该照片在查询标签上的分数，覆盖 Photo 原有的人物分含义
+export type TagPhoto = Photo & { score: number }
+
+export type TagPhotosResponse = {
+  photos: TagPhoto[]
+  total: number
+  page: number
+  tag: { id: number; label: string }
 }

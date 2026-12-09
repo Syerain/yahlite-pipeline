@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { errorText, movePhotos, recommendGroups } from '../api/client'
-import type { Group, MoveTarget, Pool, Recommendation } from '../api/types'
+import type { Group, MoveTarget, Photo, Pool, Recommendation, Tag } from '../api/types'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import ContextMenu from '../components/ContextMenu.vue'
 import EmptyState from '../components/EmptyState.vue'
@@ -9,16 +9,19 @@ import GroupList from '../components/GroupList.vue'
 import Lightbox from '../components/Lightbox.vue'
 import PhotoGrid from '../components/PhotoGrid.vue'
 import SelectionBar from '../components/SelectionBar.vue'
+import TagPanel from '../components/TagPanel.vue'
 import Toast from '../components/Toast.vue'
 import { useGroups } from '../composables/useGroups'
 import { usePhotoPool } from '../composables/usePhotoPool'
 import { useSelection } from '../composables/useSelection'
+import { useTags } from '../composables/useTags'
 import { useToast } from '../composables/useToast'
 import type { GroupEdit, MenuItem } from '../types/ui'
 
 const groupsApi = useGroups()
 const photoPool = usePhotoPool()
 const selection = useSelection()
+const tagsApi = useTags()
 const toast = useToast()
 
 const { groups, stats, loading: groupsLoading } = groupsApi
@@ -33,6 +36,16 @@ const {
   setPool,
   setPage,
 } = photoPool
+const {
+  tags,
+  selected: selectedTag,
+  photos: tagPhotos,
+  total: tagTotal,
+  page: tagPage,
+  loading: tagsLoading,
+  photosLoading: tagPhotosLoading,
+  totalPages: tagTotalPages,
+} = tagsApi
 const {
   selected: selectedSet,
   count,
@@ -65,12 +78,30 @@ const poolTitle = computed(() => {
 })
 
 const emptyMessage = computed(() => {
+  if (selectedTag.value) return `标签 ${selectedTag.value.label} 暂无照片`
   if (typeof pool.value === 'number') {
     return currentGroup.value ? `组 ${codeOf(currentGroup.value)} 暂无照片` : '该组已不存在'
   }
   if (pool.value === 'noise') return '噪声池暂无照片'
   if (pool.value === 'solo') return '独立组暂无照片'
   return '非人像池暂无照片'
+})
+
+const tagMode = computed(() => selectedTag.value !== null)
+
+const headerTitle = computed(() => (selectedTag.value ? selectedTag.value.label : poolTitle.value))
+
+// 标签模式与池模式共用同一套网格、选择与分页，仅数据源在此切换
+const shownPhotos = computed<Photo[]>(() => (tagMode.value ? tagPhotos.value : photos.value))
+const shownTotal = computed(() => (tagMode.value ? tagTotal.value : total.value))
+const shownPage = computed(() => (tagMode.value ? tagPage.value : page.value))
+const shownTotalPages = computed(() => (tagMode.value ? tagTotalPages.value : totalPages.value))
+const shownLoading = computed(() => (tagMode.value ? tagPhotosLoading.value : photosLoading.value))
+
+// 标签分只在筛选模式下传给卡片，避免与 Photo.score 含义混用
+const tagScores = computed<ReadonlyMap<string, number> | undefined>(() => {
+  if (!tagMode.value) return undefined
+  return new Map(tagPhotos.value.map((photo) => [photo.uid, photo.score]))
 })
 
 const menuItems = computed<MenuItem[]>(() => {
@@ -90,7 +121,9 @@ function codeOf(group: Group): string {
 
 async function refreshData(): Promise<void> {
   try {
-    await Promise.all([groupsApi.reload(), reloadPhotos()])
+    await Promise.all([groupsApi.reload(), reloadPhotos(), tagsApi.reload()])
+    // 标签列表重载后选中项可能已失效，故随后再取一次标签照片
+    if (tagMode.value) await tagsApi.reloadPhotos()
   } catch (error) {
     toast.error(errorText(error))
   }
@@ -119,9 +152,23 @@ function clearSelectionAndRecs(): void {
 }
 
 async function selectPool(next: Pool): Promise<void> {
-  if (next === pool.value) return
+  // 已在筛选模式时点回原池，只退出筛选，不重置池页码
+  if (next === pool.value) {
+    if (!tagMode.value) return
+    tagsApi.exit()
+    clearSelectionAndRecs()
+    editing.value = null
+    try {
+      await reloadPhotos()
+    } catch (error) {
+      toast.error(errorText(error))
+    }
+    return
+  }
   clearSelectionAndRecs()
   editing.value = null
+  // 切池即离开标签筛选，池才是主区归属
+  tagsApi.exit()
   try {
     await setPool(next)
   } catch (error) {
@@ -144,20 +191,44 @@ function selectGrouped(): void {
 
 async function goPage(next: number): Promise<void> {
   try {
-    await setPage(next)
+    if (tagMode.value) await tagsApi.setPage(next)
+    else await setPage(next)
     clearSelectionAndRecs()
   } catch (error) {
     toast.error(errorText(error))
   }
 }
 
+async function selectTag(tag: Tag): Promise<void> {
+  if (selectedTag.value?.id === tag.id) return
+  // 换标签等于换数据集，页码与选择集都必须归零
+  clearSelectionAndRecs()
+  editing.value = null
+  try {
+    await tagsApi.select(tag)
+  } catch (error) {
+    toast.error(errorText(error))
+  }
+}
+
+// 退出筛选只清标签侧状态；pool 未在筛选期间改动，故回到进入前的池
+async function exitTagMode(): Promise<void> {
+  tagsApi.exit()
+  clearSelectionAndRecs()
+  try {
+    await reloadPhotos()
+  } catch (error) {
+    toast.error(errorText(error))
+  }
+}
+
 function onSelect(payload: { index: number; event: MouseEvent }): void {
-  const uid = photos.value[payload.index]?.uid
+  const uid = shownPhotos.value[payload.index]?.uid
   if (!uid) return
   selectClick(
     uid,
     payload.index,
-    photos.value.map((photo) => photo.uid),
+    shownPhotos.value.map((photo) => photo.uid),
     payload.event,
   )
 }
@@ -281,29 +352,43 @@ onMounted(() => {
 <template>
   <div class="workbench">
     <aside class="workbench-sidebar">
-      <GroupList
-        :groups="groups"
-        :stats="stats"
-        :pool="pool"
-        :editing="editing"
-        :busy="busy"
-        @select-pool="selectPool"
-        @select-group="selectGroup"
-        @select-grouped="selectGrouped"
-        @open-menu="openGroupMenu"
-        @submit-rename="submitRename"
-        @submit-split="submitSplit"
-        @cancel-edit="editing = null"
+      <div class="sidebar-pools">
+        <GroupList
+          :groups="groups"
+          :stats="stats"
+          :pool="pool"
+          :editing="editing"
+          :busy="busy"
+          @select-pool="selectPool"
+          @select-group="selectGroup"
+          @select-grouped="selectGrouped"
+          @open-menu="openGroupMenu"
+          @submit-rename="submitRename"
+          @submit-split="submitSplit"
+          @cancel-edit="editing = null"
+        />
+      </div>
+      <TagPanel
+        :tags="tags"
+        :selected-id="selectedTag ? selectedTag.id : null"
+        :loading="tagsLoading"
+        @select="selectTag"
       />
     </aside>
 
     <section class="workbench-main">
       <div class="pool-header">
-        <h1 class="pool-title">{{ poolTitle }}</h1>
-        <span class="muted">共 <span class="mono">{{ total }}</span> 张</span>
+        <h1 class="pool-title" :class="{ 'pool-title--plain': tagMode }">{{ headerTitle }}</h1>
+        <span v-if="tagMode" class="muted">
+          命中 <span class="mono">{{ shownTotal }}</span> 张
+        </span>
+        <span v-else class="muted">共 <span class="mono">{{ shownTotal }}</span> 张</span>
         <span v-if="groupsLoading" class="muted">组信息更新中</span>
+        <button v-if="tagMode" class="btn btn-sm" type="button" @click="exitTagMode">
+          退出筛选
+        </button>
         <span class="spacer"></span>
-        <template v-if="currentGroup">
+        <template v-if="currentGroup && !tagMode">
           <button
             class="btn btn-sm"
             type="button"
@@ -332,7 +417,7 @@ onMounted(() => {
             删除组
           </button>
         </template>
-        <button class="btn btn-sm" type="button" :disabled="photosLoading" @click="refreshData">
+        <button class="btn btn-sm" type="button" :disabled="shownLoading" @click="refreshData">
           刷新
         </button>
       </div>
@@ -355,16 +440,17 @@ onMounted(() => {
       />
 
       <div class="grid-wrap scroll-area" @click.self="clearSelectionAndRecs">
-        <p v-if="photosLoading && photos.length === 0" class="grid-status muted">加载中</p>
+        <p v-if="shownLoading && shownPhotos.length === 0" class="grid-status muted">加载中</p>
         <EmptyState
-          v-else-if="photos.length === 0"
+          v-else-if="shownPhotos.length === 0"
           :message="emptyMessage"
-          hint="切换左侧的池或组，或调整分页"
+          :hint="tagMode ? '换一个标签，或退出筛选回到原池' : '切换左侧的池或组，或调整分页'"
         />
         <PhotoGrid
           v-else
-          :photos="photos"
+          :photos="shownPhotos"
           :selected="selectedSet"
+          :tag-scores="tagScores"
           @select="onSelect"
           @preview="lightboxIndex = $event"
           @clear="clearSelectionAndRecs"
@@ -375,17 +461,17 @@ onMounted(() => {
         <button
           class="btn btn-sm"
           type="button"
-          :disabled="page === 0 || photosLoading"
-          @click="goPage(page - 1)"
+          :disabled="shownPage === 0 || shownLoading"
+          @click="goPage(shownPage - 1)"
         >
           上一页
         </button>
-        <span class="mono">第 {{ page + 1 }} / {{ totalPages }} 页</span>
+        <span class="mono">第 {{ shownPage + 1 }} / {{ shownTotalPages }} 页</span>
         <button
           class="btn btn-sm"
           type="button"
-          :disabled="page >= totalPages - 1 || photosLoading"
-          @click="goPage(page + 1)"
+          :disabled="shownPage >= shownTotalPages - 1 || shownLoading"
+          @click="goPage(shownPage + 1)"
         >
           下一页
         </button>
@@ -415,7 +501,7 @@ onMounted(() => {
 
     <Lightbox
       v-if="lightboxIndex !== null"
-      :photos="photos"
+      :photos="shownPhotos"
       :index="lightboxIndex"
       @navigate="lightboxIndex = $event"
       @close="lightboxIndex = null"
@@ -434,8 +520,26 @@ onMounted(() => {
 }
 
 .workbench-sidebar {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   min-height: 0;
   border-right: var(--border-width) solid var(--color-border);
+}
+
+/* 池与组列表占满剩余高度，标签面板按自身内容高度固定在底部 */
+.sidebar-pools {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  min-height: 0;
+}
+
+/* 覆盖组列表根节点的 height: 100%，改用 flex 分配高度，避免百分比在嵌套弹性盒里失效 */
+.sidebar-pools :deep(.group-list) {
+  flex: 1 1 0;
+  height: auto;
+  min-height: 0;
 }
 
 .workbench-main {
@@ -460,6 +564,11 @@ onMounted(() => {
   font-family: var(--font-mono);
   font-size: var(--font-size);
   font-weight: 600;
+}
+
+/* 标签名是中文，等宽字体对它无意义，退回正文字体 */
+.pool-title--plain {
+  font-family: var(--font-ui);
 }
 
 .grid-wrap {
